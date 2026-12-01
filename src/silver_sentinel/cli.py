@@ -252,6 +252,19 @@ def cmd_prune_assets(args) -> int:
     return 0
 
 
+def cmd_evidence_reap(args) -> int:
+    """证据生命周期清理：失效资产证据自动归档（默认 dry-run，--apply 才写）。"""
+    from .evidence_lifecycle import reap_evidence
+
+    result = reap_evidence(
+        apply=args.apply,
+        retain_days=args.retain_days,
+        purge_days=args.purge_days,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_chain(args) -> int:
     """证据链自检：verify / list / add（登记受控断点，不改写历史哈希）。"""
     from .db import add_chain_anchor, list_chain_anchors
@@ -1858,6 +1871,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reason", default="取证永久失败，已无需举报；保留最小留痕，释放取证预算用于发现新团伙")
     p.add_argument("--restore", help="从归档 JSONL 恢复资产（需同时加 --apply）")
     p.set_defaults(func=cmd_prune_assets)
+
+    p = sub.add_parser(
+        "evidence-reap", help="证据生命周期：清理失效资产的证据（默认 dry-run）"
+    )
+    p.add_argument("--apply", action="store_true", help="真正写入；不加则只统计不删")
+    p.add_argument(
+        "--retain-days", type=int, default=None,
+        help="失效资产证据保留天数（None=用配置值，0=关闭清理）",
+    )
+    p.add_argument("--purge-days", type=int, default=7, help="回收站文件保留天数")
+    p.set_defaults(func=cmd_evidence_reap)
 
     p = sub.add_parser("chain", help="证据链：verify / list / add（受控断点，不改写历史哈希）")
     p.add_argument("action", choices=["verify", "list", "add"])

@@ -91,7 +91,13 @@ def select_candidates(
     """按安全口径挑出可删资产。只查不改。"""
     stmt = select(Asset).where(
         Asset.capture_state.in_(("failed", "dead")),
-        ~exists(select(Evidence.id).where(Evidence.asset_id == Asset.id)),
+        # 软删的证据是 tombstone（deleted_at 非空），不再算「有证据」——
+        # 否则 lifecycle 先把证据软删、prune 却因残留行一直拒绝归档资产。
+        ~exists(
+            select(Evidence.id).where(
+                Evidence.asset_id == Asset.id, Evidence.deleted_at.is_(None)
+            )
+        ),
         ~exists(select(ReportBundle.id).where(ReportBundle.asset_id == Asset.id)),
         Asset.campaign_id.is_(None),
         or_(Asset.reviewed_by.is_(None), Asset.reviewed_by == ""),

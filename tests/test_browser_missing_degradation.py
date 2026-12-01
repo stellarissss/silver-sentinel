@@ -44,9 +44,7 @@ def capmod():
         "浏览器不可用：ModuleNotFoundError: No module named 'playwright'",
         "浏览器不可用：ModuleNotFoundError: No module named \"playwright\"",
         "浏览器不可用：Error: Executable doesn't exist at /opt/ms-playwright/chromium",
-        "浏览器不可用：Please run the following command to install new browsers",
-        "浏览器不可用：RuntimeError: 检查 PLAYWRIGHT_BROWSERS_PATH 与 `playwright install chromium`",
-        "浏览器不可用：浏览器可执行文件缺失 browser executable not found",
+        "浏览器不可用：Looks like you called `playwright install` but the browsers",
     ],
 )
 def test_permanent_browser_errors_are_classified(capmod, text):
@@ -59,6 +57,11 @@ def test_permanent_browser_errors_are_classified(capmod, text):
         "浏览器不可用：RuntimeError: Sync API inside the asyncio loop",
         "浏览器不可用：Cannot switch to a different thread",
         "取证超时，已重建执行线程",
+        # 修复建议文本绝不能当「永久缺失」判据：正常的超时重建也会带这句，
+        # 2026-11-27 02:09 就是被它误判、白降级一小时。
+        "浏览器不可用：Please run the following command to install new browsers",
+        "浏览器不可用：RuntimeError: 检查 PLAYWRIGHT_BROWSERS_PATH 与 `playwright install chromium`",
+        "浏览器不可用：browser executable not found",
         "",
     ],
 )

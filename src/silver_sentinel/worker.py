@@ -203,6 +203,17 @@ def housekeeping() -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         log.debug("清理回收站失败：%s", exc)
 
+    # 证据生命周期：失效资产（站点关停/永久失败、超保留期、非团伙非高危）
+    # 的证据自动软删→清回收站→归档资产，释放磁盘。默认每 30 分钟巡检一次，
+    # 保留天数由界面配置；retain_days=0 关闭。异常只告警，不影响其它巡检。
+    lifecycle = {"disabled": True}
+    try:
+        from .evidence_lifecycle import reap_evidence
+
+        lifecycle = reap_evidence(apply=True)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("证据生命周期清理失败：%s", exc)
+
     # 盯防对账：watch/confirmed 必须有对应的 WatchTarget，否则只剩低频复访。
     # 纳管调用点分散，靠对账兜底比在每个调用点加分支可靠。
     watch = {"added": 0}
@@ -219,6 +230,8 @@ def housekeeping() -> dict[str, Any]:
         "task_runs_removed": removed_runs,
         "tmp_removed": tmp,
         "trash_removed": trash.get("removed", 0),
+        "evidence_reaped": lifecycle.get("evidence_deleted", 0),
+        "assets_pruned": lifecycle.get("assets_pruned", 0),
         "watch_reconciled": watch.get("added", 0),
         "disk_free_gb": round(free_gb, 2),
         "disk_used_pct": round(usage.used / usage.total * 100, 1),

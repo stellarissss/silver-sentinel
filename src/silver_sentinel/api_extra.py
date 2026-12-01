@@ -993,6 +993,9 @@ class CaptureIn(BaseModel):
     max_batch: int | None = None
     swap_limit_mb: int | None = None
     min_free_mem_mb: int | None = None
+    browser_dispose: bool | None = None
+    heap_trim: bool | None = None
+    evidence_retain_days: int | None = None
 
 
 @router.get("/api/settings")
@@ -1059,6 +1062,14 @@ def settings_capture(payload: CaptureIn) -> dict[str, Any]:
     if payload.min_free_mem_mb is not None:
         values[runtime_settings.CAPTURE_MIN_FREE_MEM_MB] = str(
             max(0, min(4096, payload.min_free_mem_mb))
+        )
+    if payload.browser_dispose is not None:
+        values[runtime_settings.CAPTURE_BROWSER_DISPOSE] = "1" if payload.browser_dispose else "0"
+    if payload.heap_trim is not None:
+        values[runtime_settings.CAPTURE_HEAP_TRIM] = "1" if payload.heap_trim else "0"
+    if payload.evidence_retain_days is not None:
+        values[runtime_settings.EVIDENCE_RETAIN_DAYS] = str(
+            max(0, min(3650, payload.evidence_retain_days))
         )
     if values:
         runtime_settings.set_many(values, by="web")

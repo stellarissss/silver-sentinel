@@ -281,7 +281,7 @@ def _follow_cta(page, obs: WebObservation, *, budget: float = 18.0) -> None:
     obs.apk_links = obs.apk_links[:20]
 
 
-def _shrink_image(data: bytes, *, max_height: int = 6000, max_bytes: int = 1_400_000) -> bytes:
+def _shrink_image(data: bytes, *, max_height: int = 4000, max_bytes: int = 1_000_000) -> bytes:
     """把全页截图裁到可接受的高度与体积。失败时原样返回，不能让截图问题拖垮取证。"""
     try:
         from io import BytesIO

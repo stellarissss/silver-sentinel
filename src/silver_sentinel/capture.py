@@ -342,6 +342,39 @@ def _worker_snapshot() -> dict[str, Any]:
         return {}
 
 
+def release_browser_resources() -> None:
+    """一批取证结束后释放浏览器进程与 glibc 空闲堆，供低性能机器长期驻留。
+
+    两个动作都是「时间换空间」：关浏览器下次要 2~4s 冷启动，malloc_trim 也有
+    一点开销，但换来的是内存不随取证次数单调增长。在 ≤2G 的非专用服务器上，
+    这比「省下冷启动那几秒、最后把整机拖进 swap 颠簸」值得得多。
+
+    两个开关都由 runtime_settings 控制，界面可调；默认开启。都不抛异常——
+    资源回收失败只能影响性能，绝不能中断取证线程。
+    """
+    try:
+        if runtime_settings.get_bool(runtime_settings.CAPTURE_BROWSER_DISPOSE, True):
+            from .sandbox.web import get_web_sandbox
+
+            sb = get_web_sandbox()
+            if getattr(sb, "_browser", None) is not None:
+                sb.close()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("释放浏览器失败（不影响取证）：%s", exc)
+
+    try:
+        if runtime_settings.get_bool(runtime_settings.CAPTURE_HEAP_TRIM, True):
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6")
+            # malloc_trim(0) 把 top chunk 之外的空闲 arena 还给内核；Python 对象
+            # 被 GC 后内存回到 glibc 但 RSS 不降，正是进程常年占 800MB 的原因。
+            # 非 glibc / 不支持时返回 0，静默跳过。
+            libc.malloc_trim(0)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("heap trim 失败（不影响取证）：%s", exc)
+
+
 def run_batch(limit: int = 2) -> dict[str, Any]:
     """执行一批取证。单进程串行：2G 内存跑不了并发 Chromium。"""
     now = utcnow()
@@ -453,6 +486,11 @@ def run_batch(limit: int = 2) -> dict[str, Any]:
                 asset.capture_error = error
                 asset.capture_retry_at = retry_at
         results.append({"asset_id": asset_id, "ok": ok, "error": error, "detail": result})
+    # 一批跑完立即释放浏览器与空闲堆。低性能机器上这是「不触底」的关键：
+    # 不这么做，浏览器堆随导航缓慢增长、glibc 空闲堆又不归还，RSS 只涨不跌，
+    # 几天后就靠 swap 硬撑。冷启动的几秒是值得付的代价。
+    if claimed:
+        release_browser_resources()
     return {"ran": len(results), "ok": sum(1 for r in results if r["ok"]), "results": results}
 
 
@@ -713,14 +751,16 @@ _BROWSER_FAIL_LIMIT = 3
 # 根因是「浏览器运行时压根没装」属于**永久性**故障：重启进程永远不会自愈。
 # 因此先按错误文本分型：装没装这类永久性错误走长冷却降级（服务在线、页面
 # 能开、只是不取证），只有真正的进程级毒化才保留 os._exit 重启自愈。
+# 只匹配真正的「运行时没装」特征，**不能**用修复建议文本当 marker：
+# web.py 给所有浏览器启动失败都附加了「`playwright install chromium`」提示，
+# 若拿它当判据，正常的超时重建/线程切换（可自愈）会被误判成永久缺失，白降级
+# 一小时取证。线上 2026-11-27 02:09 就踩过这个坑。
 _PERMANENT_BROWSER_MARKERS = (
     "no module named 'playwright'",
     "no module named \"playwright\"",
-    "modulenotfounderror",
-    "executable doesn't exist",
-    "please run the following command to install",
-    "playwright install chromium",
-    "browser executable",
+    "modulenotfounderror: no module named 'playwright'",
+    "executable doesn't exist at",
+    "browser executable doesn't exist",
     "looks like you called `playwright",
 )
 

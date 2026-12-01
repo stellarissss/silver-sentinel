@@ -48,6 +48,11 @@ CAPTURE_MAX_BATCH = "capture.max_batch"        # 性能充裕时每轮最多取�
 CAPTURE_SWAP_LIMIT_MB = "capture.swap_limit_mb"  # swap 已用超过此值就降速/暂停
 CAPTURE_MIN_FREE_MEM_MB = "capture.min_free_mem_mb"  # 可用内存硬下限，低于此完全停
 
+# 低性能非专用服务器优化（时间换空间，确保进程不中断、不触底）
+CAPTURE_BROWSER_DISPOSE = "capture.browser_dispose"  # 1=每条取证后立即关浏览器并归还堆；0=保留复用
+CAPTURE_HEAP_TRIM = "capture.heap_trim"              # 1=每轮取证后 malloc_trim 把空闲堆还给 OS
+EVIDENCE_RETAIN_DAYS = "evidence.retain_days"        # 失效资产的证据保留天数，0=关闭自动清理
+
 DEFAULTS: dict[str, str] = {
     LLM_BASE_URL: "",
     LLM_API_KEY: "",
@@ -64,6 +69,9 @@ DEFAULTS: dict[str, str] = {
     CAPTURE_MAX_BATCH: "2",
     CAPTURE_SWAP_LIMIT_MB: "256",
     CAPTURE_MIN_FREE_MEM_MB: "120",
+    CAPTURE_BROWSER_DISPOSE: "1",
+    CAPTURE_HEAP_TRIM: "1",
+    EVIDENCE_RETAIN_DAYS: "30",
 }
 
 _TTL = 5.0
@@ -252,5 +260,8 @@ def llm_public() -> dict[str, Any]:
             "max_batch": get_int(CAPTURE_MAX_BATCH, 2),
             "swap_limit_mb": get_int(CAPTURE_SWAP_LIMIT_MB, 256),
             "min_free_mem_mb": get_int(CAPTURE_MIN_FREE_MEM_MB, 120),
+            "browser_dispose": get_bool(CAPTURE_BROWSER_DISPOSE, True),
+            "heap_trim": get_bool(CAPTURE_HEAP_TRIM, True),
+            "evidence_retain_days": get_int(EVIDENCE_RETAIN_DAYS, 30),
         },
     }
