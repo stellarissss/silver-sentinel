@@ -10,10 +10,15 @@ class _FakeSandbox:
     def __init__(self):
         self._browser = object()
         self.closed = 0
+        self.reaped = 0
 
     def close(self):
         self.closed += 1
         self._browser = None
+
+    def reap_orphan_drivers(self):
+        self.reaped += 1
+        return 0
 
 
 def test_dispose_off_does_not_touch_browser(monkeypatch, tmp_path):
@@ -35,6 +40,7 @@ def test_dispose_on_closes_browser(monkeypatch):
     cap.release_browser_resources()
     assert fake.closed == 1
     assert fake._browser is None
+    assert fake.reaped == 1, "close 后应当场收割残留的 driver 孤儿"
 
 
 def test_release_never_raises_when_sandbox_broken(monkeypatch):

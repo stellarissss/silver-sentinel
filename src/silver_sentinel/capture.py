@@ -359,6 +359,13 @@ def release_browser_resources() -> None:
             sb = get_web_sandbox()
             if getattr(sb, "_browser", None) is not None:
                 sb.close()
+                # close() 跨线程时 playwright.stop() 会失败被吞，driver(node)
+                # 及其 chromium 子进程可能残留为孤儿。原先要等下一次取证前的
+                # reap 才清，间隙里白占几百 MB；这里当场收割，不留空窗。
+                try:
+                    sb.reap_orphan_drivers()
+                except Exception:  # noqa: BLE001
+                    pass
     except Exception as exc:  # noqa: BLE001
         log.debug("释放浏览器失败（不影响取证）：%s", exc)
 
