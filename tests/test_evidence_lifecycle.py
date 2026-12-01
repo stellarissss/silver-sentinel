@@ -27,7 +27,7 @@ def _seed(session):
     # 应清理：关停、超期、无团伙非高危
     stale = _add(
         session, "stale.example", capture_state="dead", tier="cold",
-        last_capture_at=old,
+        first_seen=old,
     )
     # 保留：高危
     high = _add(
@@ -37,7 +37,7 @@ def _seed(session):
     # 保留：在监控
     watched = _add(
         session, "watch.example", capture_state="failed", tier="watch",
-        last_capture_at=old,
+        first_seen=old,
     )
     # 保留：有团伙归属
     gang = _add(
@@ -52,13 +52,13 @@ def _seed(session):
     # 保留：有举报包
     reported = _add(
         session, "reported.example", capture_state="dead", tier="cold",
-        last_capture_at=old,
+        first_seen=old,
     )
     session.add(ReportBundle(code="RB-TEST-001", asset_id=reported.id, channel="test", body=""))
-    # 保留：最近取证（未超期）
+    # 保留：最近才发现（未超期）
     fresh = _add(
         session, "fresh.example", capture_state="dead", tier="cold",
-        last_capture_at=utcnow(),
+        first_seen=utcnow(),
     )
     return {
         "stale": stale.id, "high": high.id, "watch": watched.id,

@@ -33,7 +33,7 @@ import logging
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import exists, or_, select
 
 from . import runtime_settings
 from .db import session_scope
@@ -51,15 +51,16 @@ _KEEP_VERDICTS = ("high_risk",)
 def select_stale(session: Any, *, retain_days: int) -> list[Asset]:
     """按安全口径挑出可清理的失效资产。只查不改。"""
     cutoff = utcnow() - timedelta(days=retain_days)
-    # 取证时间优先，缺失时退回 last_seen——避免从未取证的老资产永不清理。
-    # 必须用 coalesce：SQLite 里 or_(列A, 列B) 是布尔或，返回 0/1 而非非空列，
-    # 会让判断完全失效（把最近取证的资产也选进来）。
-    stamp = func.coalesce(Asset.last_capture_at, Asset.last_seen)
+    # 年龄基准必须用 first_seen（首次发现），绝不能用 last_seen / last_capture_at：
+    # 线上 3311 条 failed 资产 last_capture_at 为 NULL，而 last_seen 被反复发现
+    # 每天刷新，用它们当基准会让这批最该清理的垃圾永远达不到保留期。
+    # first_seen 不被任何后续动作刷新——一个目标折腾了 retain_days 天仍失败/关停，
+    # 才算真正失效。这也让「刚发现、还没来得及取证」的新目标不会被误清。
     stmt = (
         select(Asset)
         .where(
             Asset.capture_state.in_(("dead", "failed")),
-            stamp < cutoff,
+            Asset.first_seen < cutoff,
             Asset.verdict.notin_(_KEEP_VERDICTS),
             Asset.tier.notin_(_KEEP_TIERS),
             Asset.campaign_id.is_(None),
