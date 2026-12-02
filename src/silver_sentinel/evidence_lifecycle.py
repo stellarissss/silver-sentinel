@@ -139,6 +139,10 @@ def reap_evidence(
         log.debug("purge trash 失败：%s", exc)
 
     # 证据已软删，资产本身交给 prune 归档+删除（它有自己的安全口径与留痕）。
+    # 关键：必须把 Archive 范围限定在 select_stale 按 first_seen 保留期筛出的
+    # 那批 id。否则 prune 的全库口径（只看 capture_state=dead/failed）会把
+    # 未满保留期、只是暂时失败的资产一并归档——「保留 30 天」的承诺就被
+    # 悄悄绕过了。团伙/高危/在监控的那批 select_stale 已排除，不会进来。
     pruned: dict[str, Any] = {}
     if snapped:
         try:
@@ -148,6 +152,7 @@ def reap_evidence(
                 apply=True,
                 include_observed=False,
                 include_high_risk=False,
+                only_ids={int(x["id"]) for x in snapped},
                 reason="资产已失效且证据已清理，自动归档释放空间",
             )
         except Exception as exc:  # noqa: BLE001

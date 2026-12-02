@@ -113,13 +113,31 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         start_monitor()
     yield
 
-    # 优雅收尾：把事件日志刷盘，别丢最后几条
-    try:
-        from .worker import stop_all
+    # 优雅收尾：停掉全部后台线，再把事件日志刷盘。
+    # 以前只停 worker，发现引擎/调度器/副本/证据仓/监控仍在跑：生产上靠
+    # 进程退出兜底看不出问题，但 TestClient 反复进出 lifespan 时，旧线程
+    # 会继续往已关闭的日志流写，刷出成片 "I/O operation on closed file"，
+    # 还会跨用例污染数据库。统一停机后这两类噪声都消失。每条独立 try，
+    # 任何一条失败都不影响其余线程的收尾。
+    def _safe_stop(label: str, fn) -> None:  # noqa: ANN001
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            logger.debug("后台线收尾失败：%s", label, exc_info=True)
 
-        stop_all()
-    except Exception:  # noqa: BLE001
-        pass
+    from . import monitor as _monitor
+    from .core import replica as _replica
+    from .discover import engine as _discover_engine
+    from .pipeline import get_scheduler as _get_scheduler
+    from .vault import get_vault as _get_vault
+    from .worker import stop_all as _stop_worker
+
+    _safe_stop("worker", _stop_worker)
+    _safe_stop("scheduler", _get_scheduler().stop)
+    _safe_stop("discover", _discover_engine.get_engine().stop)
+    _safe_stop("replica", _replica.get_replica().stop)
+    _safe_stop("vault", _get_vault().stop)
+    _safe_stop("monitor", _monitor.stop_background)
     try:
         from .core.eventlog import get_log
 

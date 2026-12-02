@@ -417,7 +417,7 @@ def ops_tasks(limit: int = Query(default=30, le=200)) -> dict[str, Any]:
                 "elapsed": round((r.finished_at - r.started_at).total_seconds(), 1)
                 if r.finished_at and r.started_at else None,
                 "stats": r.stats,
-                "error": r.error[:200],
+                "error": (r.error or "")[:200],
             }
             for r in rows
         ]

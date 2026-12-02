@@ -377,18 +377,28 @@ def rescore(
     text: str | None = None,
     trigger: str = "rescore",
     allow_downgrade: bool = False,
+    evidence_id: int | None = None,
 ) -> dict[str, Any]:
-    """重算一个资产。`text=None` 时自动去证据仓取最新正文（含解密）。"""
+    """重算一个资产。`text=None` 时自动去证据仓取最新正文（含解密）。
+
+    evidence_id 是幂等键：取证路径已经写入 page_text 证据并直接传入文本，
+    显式带上它的 id，避免 meta.scoring.evidence_id=0 让流水线误判「有正文
+    未重评」而多排一轮。不传（默认）时仍按旧逻辑：有文本时用 0，无文本时
+    从证据仓取最新正文的 id。
+    """
     from .. import triage
     from ..evidence import latest_text_row, read_text
 
-    evidence_id = 0
-    if text is None:
+    if evidence_id is not None:
+        body = text if text is not None else ""
+        evid = evidence_id
+    elif text is None:
         row = latest_text_row(session, asset.id)
         body = read_text(row)
-        evidence_id = row.id if row is not None else 0
+        evid = row.id if row is not None else 0
     else:
         body = text
+        evid = 0
     before = {"score": float(asset.score or 0.0), "verdict": asset.verdict, "tier": asset.tier}
 
     # 历史资产没跑过「自称」抽取（本轮才上线）。重评时顺手从 page_html 补一次，
@@ -434,7 +444,7 @@ def rescore(
         "coverage": dict(assessment.coverage),
         # 幂等键：正文证据的 id。下次只在这条证据变了（新取证）时才重评，
         # 否则流水线会每小时把同一批资产无限重算。
-        "evidence_id": evidence_id,
+        "evidence_id": evid,
     }
     asset.meta = meta
 

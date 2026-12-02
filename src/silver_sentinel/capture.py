@@ -321,7 +321,7 @@ def queue_summary() -> dict[str, Any]:
         "next_due_in_minutes": round((next_due - now).total_seconds() / 60, 1) if next_due else 0,
         "worker": _worker_snapshot(),
         "recent_failures": [
-            {"asset_id": t.asset_id, "error": t.error[:200], "attempts": t.attempts} for t in failed
+            {"asset_id": t.asset_id, "error": (t.error or "")[:200], "attempts": t.attempts} for t in failed
         ],
     }
 
@@ -493,11 +493,8 @@ def run_batch(limit: int = 2) -> dict[str, Any]:
                 asset.capture_error = error
                 asset.capture_retry_at = retry_at
         results.append({"asset_id": asset_id, "ok": ok, "error": error, "detail": result})
-    # 一批跑完立即释放浏览器与空闲堆。低性能机器上这是「不触底」的关键：
-    # 不这么做，浏览器堆随导航缓慢增长、glibc 空闲堆又不归还，RSS 只涨不跌，
-    # 几天后就靠 swap 硬撑。冷启动的几秒是值得付的代价。
-    if claimed:
-        release_browser_resources()
+    # 释放已下沉到 capture_asset()（覆盖手动/监控/研判/批量全部路径），
+    # 这里不再重复调用：批内每条之后已经关过浏览器、归还过空闲堆。
     return {"ran": len(results), "ok": sum(1 for r in results if r["ok"]), "results": results}
 
 
@@ -727,16 +724,25 @@ def capture_asset(asset_id: int) -> dict[str, Any]:
         return {"ok": False, "busy": True, "reason": "取证超时，已重建执行线程"}
     except Exception as exc:  # noqa: BLE001 线程里的异常不该变成 500
         log.exception("取证线程异常 asset=%s", asset_id)
+        # 异常路径同样要回收：不能只照顾正常返回，否则一次异常就把浏览器
+        # 连同空闲堆留在进程里，直到下一次正常取证才清——低性能机上这段
+        # 空窗足以把可用内存推到见底。释放幂等，重复调用无副作用。
+        release_browser_resources()
         return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"[:300]}
     else:
         # 浏览器起不来时，这个线程已经被 Playwright 留下的 event loop 毒化了，
         # 留在池里只会让后面每一次取证都报同一句话。换一个新线程。
         text = f"{result.get('reason') or ''}{result.get('error') or ''}"
         if "浏览器不可用" in text or "asyncio loop" in text or "different thread" in text:
-            _reset_capture_pool()
+            _reset_capture_pool()   # 内含 close()，已经回收浏览器
             _note_browser_failure(text)
         else:
             _BROWSER_FAILS[0] = 0
+            # 所有调用方（手动取证 / 监控复访 / 研判周期）都走这里。
+            # 以前只有 run_batch 在批末释放，绕过它的三条路径会让浏览器
+            # 用完不关、堆不归还——正是「跑一阵内存只涨不跌」的来源。
+            # 放在这一层统一兜底，run_batch 里那段重复释放随之移除。
+            release_browser_resources()
         return result
 
 
@@ -959,6 +965,7 @@ def _capture_asset_locked(asset_id: int) -> dict[str, Any]:
     evidence_written: list[str] = []
     # 整段事务串行：chain_tip() 读到链尾到 commit 之间不能插进别的写事务，
     # 否则两条链会各自按旧链尾算 prev_hash，链就分叉（线上 id=15535 那处）。
+    page_text_evid = 0  # 本轮 page_text 证据 id，传给 rescore 作幂等键
     with chain_write_scope() as s:
         asset = s.get(Asset, asset_id)
         if asset is None:
@@ -972,10 +979,11 @@ def _capture_asset_locked(asset_id: int) -> dict[str, Any]:
             )
             evidence_written.append("page_html")
         if obs.text:
-            append_evidence(
+            text_row = append_evidence(
                 s, asset_id, "page_text", obs.text.encode("utf-8")[:_MAX_TEXT],
                 note=f"页面正文 {url_note}", extension=".txt", mime="text/plain",
             )
+            page_text_evid = int(getattr(text_row, "id", 0) or 0)
             evidence_written.append("page_text")
         if obs.screenshot:
             append_evidence(
@@ -1296,7 +1304,10 @@ def _capture_asset_locked(asset_id: int) -> dict[str, Any]:
         # 于是取证做得再多，也永远进不了 watch（域名特征上限 38.8 < 50）。
         from .scoring.reassess import rescore
 
-        rescored = rescore(s, asset, facts=facts, text=obs.text or "", trigger="capture")
+        rescored = rescore(
+            s, asset, facts=facts, text=obs.text or "",
+            evidence_id=page_text_evid, trigger="capture",
+        )
         decision_reasons = rescored["reasons"]
         new_tier = asset.tier
         new_score = float(asset.score or 0.0)
@@ -2238,11 +2249,19 @@ def ensure_watch(
             return False
         if not force and asset.tier not in (TIER_WATCH, TIER_CONFIRMED):
             return False
+        # 已判死的站不该再进盯防池。重扫死站时 intake/reassess 仍会调这里，
+        # 此前不检查 capture_state，会把 NXDOMAIN 站重新 enabled=True，
+        # 又占回配额、又反复排队烧浏览器。人工 force 保留用户意图优先。
+        if not force and (asset.capture_state or "") == "dead":
+            return False
         existing = s.scalar(
             select(WatchTarget).where(WatchTarget.kind == "asset", WatchTarget.value == asset.value[:200])
         )
         interval = interval_minutes or (120 if asset.tier == TIER_CONFIRMED else 360)
         if existing is not None:
+            # 死站不复活（与 reconcile_watch / prune_watch 同一口径）
+            if not force and (asset.capture_state or "") == "dead":
+                return False
             existing.asset_id = asset.id
             existing.enabled = True
             existing.interval_minutes = min(existing.interval_minutes or interval, interval)
@@ -2251,8 +2270,15 @@ def ensure_watch(
                 existing.auto = False
             return False
 
+        # 只统计启用中的自动目标：被 prune_watch 停用的死站/降级目标仍留在
+        # 表里保外键，但不再占 200 个名额。此前统计全部 auto 行，导致名额
+        # 被停用目标长期占满，新 watch 资产永远纳管不进来。
         auto_rows = list(
-            s.scalars(select(WatchTarget).where(WatchTarget.auto.is_(True)))
+            s.scalars(
+                select(WatchTarget).where(
+                    WatchTarget.auto.is_(True), WatchTarget.enabled.is_(True)
+                )
+            )
         )
         if len(auto_rows) >= MAX_AUTO_WATCH:
             # 淘汰最低分：先看资产分，人工目标不在候选里
@@ -2261,8 +2287,12 @@ def ensure_watch(
                 return a.score if a else 0.0
 
             victim = min(auto_rows, key=rank)
-            s.delete(victim)
-            s.flush()
+            # 用停用而非删除：scan_runs.target_id 外键无级联，生产开了
+            # PRAGMA foreign_keys=ON，直接 delete 会在有巡检历史时抛
+            # IntegrityError，被上层吞掉后新资产就永远纳管不进来。
+            victim.enabled = False
+            victim.next_run_at = None
+            victim.note = f"{victim.note or ''}\n[配额淘汰] 自动盯防满 {MAX_AUTO_WATCH}，让位高分目标".strip()[:1000]
 
         s.add(
             WatchTarget(
@@ -2321,9 +2351,13 @@ def reconcile_watch(limit: int = MAX_AUTO_WATCH) -> dict[str, int]:
         for asset in rows:
             key = asset.value[:200]
             existing = by_value.get(key)
+            if current >= limit:
+                break
             if existing is not None:
                 if not existing.enabled and existing.auto:
-                    # 曾经被停用（如死站恢复 / 降级后又升回来）：复活并立刻复访
+                    # 曾经被停用（如死站恢复 / 降级后又升回来）：复活并立刻复访。
+                    # 复活同样要占配额：此前 current += 1 写在配额判断之后，
+                    # 满额时仍会一路复活，自动盯防数悄悄越过 MAX_AUTO_WATCH。
                     existing.enabled = True
                     existing.asset_id = asset.id
                     existing.next_run_at = utcnow() + timedelta(minutes=5)
@@ -2331,8 +2365,6 @@ def reconcile_watch(limit: int = MAX_AUTO_WATCH) -> dict[str, int]:
                     revived += 1
                     current += 1
                 continue
-            if current >= limit:
-                break
             s.add(
                 WatchTarget(
                     kind="asset",
@@ -2492,8 +2524,16 @@ def evidence_matrix(asset_id: int) -> dict[str, Any]:
     }
 
 
-def asset_zip(asset_id: int) -> bytes:
-    """把一份资产的全部证据打成一个 ZIP，附 manifest（含哈希链）。"""
+def asset_zip(asset_id: int, dest=None) -> bytes:
+    """把一份资产的全部证据打成一个 ZIP，附 manifest（含哈希链）。
+
+    dest 是可选的二进制流（文件句柄 / BytesIO）。传入时直接往它写，
+    返回 b""；不传时写内存 BytesIO 并返回整包字节（旧调用契约）。
+    下载路径传文件句柄，避免几十 MB 的 APK 包在内存里再复制一份。
+    """
+    own_buf = dest is None
+    if own_buf:
+        dest = io.BytesIO()
     with session_scope() as s:
         asset = s.get(Asset, asset_id)
         if asset is None:
@@ -2526,8 +2566,7 @@ def asset_zip(asset_id: int) -> bytes:
             "evidence": payload,
         }
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         for item, row in zip(payload, rows, strict=False):
             # 明文可能已被证据仓脱敏，这里必须解密后再写入；
@@ -2537,7 +2576,7 @@ def asset_zip(asset_id: int) -> bytes:
                 zf.writestr(f"evidence/{item['file']}", data)
             else:
                 zf.writestr(f"evidence/{item['file']}.MISSING.txt", f"sha256={row.sha256}\n该证据的明文与密文均不可读\n")
-    return buf.getvalue()
+    return dest.getvalue() if own_buf else b""
 
 
 def asset_zip_file(asset_id: int) -> Path:
@@ -2561,8 +2600,10 @@ def asset_zip_file(asset_id: int) -> Path:
             continue
     handle, name = tempfile.mkstemp(prefix=f"evidence-{asset_id}-", suffix=".zip", dir=tmp_dir)
     try:
+        # 直接把 ZIP 流写到文件句柄，不在内存里构造整包再复制一遍。
+        # 含大 APK 的资产可达几十 MB，两份峰值是低性能机上的真实风险。
         with os.fdopen(handle, "wb") as fh:
-            fh.write(asset_zip(asset_id))
+            asset_zip(asset_id, dest=fh)
     except Exception:
         Path(name).unlink(missing_ok=True)
         raise

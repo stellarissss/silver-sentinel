@@ -1364,7 +1364,11 @@ class DiscoveryEngine:
                 if not self.deduper.add(domain):
                     continue
                 with self._pending_lock:
-                    self.pending.append((obs, "domain", domain, match.score, match.terms))
+                    # _persist 按 6 元素解包 (obs, kind, value, score, terms, host)。
+                    # 这里此前只 append 5 个，导致整批 ValueError 被 _flush 当成
+                    # 非 locked 错误直接丢弃——search-history 发现的线索一条都
+                    # 落不了库，API 还返回 queued>0 的假成功。补上 host=domain。
+                    self.pending.append((obs, "domain", domain, match.score, match.terms, domain))
                 total += 1
             time.sleep(2)
         self._flush(force=True)

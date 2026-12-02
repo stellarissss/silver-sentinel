@@ -87,8 +87,13 @@ def select_candidates(
     include_observed: bool = False,
     include_high_risk: bool = False,
     limit: int = 0,
+    only_ids: set[int] | None = None,
 ) -> list[Asset]:
-    """按安全口径挑出可删资产。只查不改。"""
+    """按安全口径挑出可删资产。只查不改。
+
+    only_ids 传给生命周期清理：只归档已经按 first_seen 保留期筛出的那批，
+    不能让 prune 的全库口径把未满保留期的资产一起端掉。
+    """
     stmt = select(Asset).where(
         Asset.capture_state.in_(("failed", "dead")),
         # 软删的证据是 tombstone（deleted_at 非空），不再算「有证据」——
@@ -106,6 +111,9 @@ def select_candidates(
         stmt = stmt.where(Asset.tier.notin_(("watch", "confirmed")))
     if not include_high_risk:
         stmt = stmt.where(Asset.verdict != "high_risk")
+    if only_ids is not None:
+        # 空集合时加一个恒假条件，避免退化成「不带过滤」的全库删除
+        stmt = stmt.where(Asset.id.in_(only_ids)) if only_ids else stmt.where(Asset.id < 0)
     stmt = stmt.order_by(Asset.id)
     if limit > 0:
         stmt = stmt.limit(limit)
@@ -179,6 +187,7 @@ def prune(
     limit: int = 0,
     reason: str = DEFAULT_REASON,
     archive_dir: Path | str | None = None,
+    only_ids: set[int] | None = None,
 ) -> dict[str, Any]:
     """默认 dry-run。apply=True 才归档、留痕、删除。"""
     init_db()
@@ -188,6 +197,7 @@ def prune(
             include_observed=include_observed,
             include_high_risk=include_high_risk,
             limit=limit,
+            only_ids=only_ids,
         )
 
     result: dict[str, Any] = {

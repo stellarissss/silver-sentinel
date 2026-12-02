@@ -299,45 +299,52 @@ def verify_chain(session: Session, asset_id: int | None = None) -> dict:
     保持历史原样，校验从它这里另起一段。这样既能如实反映「这里分过叉」，
     又不用改写历史哈希，健康检查也不会把并发写入误报成证据被篡改。
     """
-    all_rows = list(session.scalars(select(Evidence).order_by(Evidence.id)))
+    # 流式逐行校验：不构造整表 list。线上 evidence 5.7 万条，整表 ORM 化
+    # 一次几百 MB + 长时间持 GIL，和 vault 账本全量解析是同一类内存尖峰。
+    # 只取校验必需的六列，用 yield_per 分批 fetch，内存恒定。
     anchors = {r.evidence_id: r.reason for r in session.scalars(select(ChainAnchor))}
 
     # 链是全局的：每条证据的 prev_hash 指向「全库上一条」的 chain_hash，
-    # 那条证据可能属于另一个资产。按资产过滤时若还从 prev="" 起算，
-    # 只要该资产不是全库第一条就会必然误报断点（GET /api/verify-chain
-    # ?asset_id=N 一直不可用就是这么来的）。这里先建 id→前一条链尾的映射。
-    prev_by_id: dict[int, str] = {}
-    head = ""
-    for r in all_rows:
-        prev_by_id[r.id] = head
-        head = r.chain_hash
+    # 那条证据可能属于另一个资产。按资产过滤时仍用全库游标推进，只校验
+    # 命中的行——否则从 prev="" 起算会让任意非首行资产必然误报断点。
+    stream = session.execute(
+        select(
+            Evidence.id, Evidence.asset_id, Evidence.prev_hash,
+            Evidence.sha256, Evidence.chain_hash, Evidence.captured_at,
+        ).order_by(Evidence.id)
+    ).yield_per(500)
 
-    target = [r for r in all_rows if asset_id is None or r.asset_id == asset_id]
+    prev_cursor = ""     # 全库上一条的 chain_hash
+    head = ""
     checked = 0
     breaks: list[dict] = []
-    for row in target:
-        if row.id in anchors:
-            # 受控锚点：这里另起一段，不要求接上前一条，但哈希本身仍要自洽。
-            breaks.append({"evidence_id": row.id, "reason": anchors[row.id]})
-            expected_prev = row.prev_hash
+    for rid, row_asset, prev_hash, sha256, chain_hash, captured in stream:
+        # 锚点行另起一段：校验它自身时不要求接上 prev_cursor，
+        # 但它的 chain_hash 仍要按自身 prev_hash 自洽，并继续作为下一条的前驱。
+        if rid in anchors:
+            breaks.append({"evidence_id": rid, "reason": anchors[rid]})
+            expected_prev = prev_hash
         else:
-            expected_prev = prev_by_id.get(row.id, "")
-        expected = compute_chain_hash(row.prev_hash, row.sha256, row.captured_at.isoformat())
-        if row.prev_hash != expected_prev or row.chain_hash != expected:
-            # 区分「被改过」和「压根没写过链」：早期手工导入的数据链是空的，
-            # 直接报「断点」会让人以为有人动过证据。
+            expected_prev = prev_cursor
+        head = chain_hash or head
+        prev_cursor = chain_hash
+
+        if asset_id is not None and row_asset != asset_id:
+            continue
+        expected = compute_chain_hash(prev_hash, sha256, captured.isoformat())
+        if prev_hash != expected_prev or chain_hash != expected:
             reason = (
                 "该条证据没有链哈希（早期导入或人工写入）"
-                if not row.chain_hash
+                if not chain_hash
                 else "链哈希不匹配，内容可能被改动"
             )
             return {
                 "ok": False,
                 "checked": checked,
-                "broken_at": row.id,
+                "broken_at": rid,
                 "reason": reason,
                 "expected_prev": expected_prev,
-                "actual_prev": row.prev_hash,
+                "actual_prev": prev_hash,
                 "anchors": breaks,
             }
         checked += 1

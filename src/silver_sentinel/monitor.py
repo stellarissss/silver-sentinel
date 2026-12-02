@@ -33,6 +33,17 @@ log = logging.getLogger(__name__)
 
 MAX_NEW_PER_RUN = 15
 
+# 监控调度线程的 lifecycle。用模块级事件，让 lifespan 收尾能统一停机；
+# 用局部事件时 TestClient 反复进出 lifespan 会留下仍在跑的旧线程。
+_MONITOR_STOP = threading.Event()
+_MONITOR_THREAD: threading.Thread | None = None
+
+
+def stop_background() -> None:
+    """停掉监控调度线程（幂等）。"""
+    _MONITOR_STOP.set()
+
+
 # 资产已经没了（被合并或清理）时不该继续当失败重试，直接停掉盯防
 _GONE_REASONS = ("资产不存在", "资产消失")
 
@@ -347,7 +358,11 @@ def run_due(limit: int = 10) -> list[dict]:
 
 
 def start_background(stop_event: threading.Event | None = None) -> threading.Thread:
-    stop = stop_event or threading.Event()
+    global _MONITOR_THREAD
+    stop = stop_event or _MONITOR_STOP
+    # 复用同一个事件时先清掉，允许 lifespan 退出后在同一进程重启（测试常见）。
+    if stop is _MONITOR_STOP:
+        _MONITOR_STOP.clear()
 
     def _loop() -> None:
         log.info("监控调度已启动，tick=%ss", settings.monitor_tick_seconds)
@@ -361,5 +376,6 @@ def start_background(stop_event: threading.Event | None = None) -> threading.Thr
             stop.wait(settings.monitor_tick_seconds)
 
     thread = threading.Thread(target=_loop, name="silver-monitor", daemon=True)
+    _MONITOR_THREAD = thread
     thread.start()
     return thread

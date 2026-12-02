@@ -695,7 +695,11 @@ class WebSandbox:
                     full_page=True, type="jpeg", quality=68,
                     animations="disabled", timeout=shot_timeout
                 )
-                obs.screenshot_full = _shrink_image(raw, max_height=6000)
+                # 不覆盖 max_height/max_bytes 默认值：默认 4000px / 1MB 是
+                # v1.16.17 为低性能机器定的上限。此前这里硬传 6000，把
+                # 函数默认值的收紧整个绕开——一张超长落地页解码后仍可能
+                # 占几十 MB，正是 swap 颠簸的触发源。统一走默认上限。
+                obs.screenshot_full = _shrink_image(raw)
             except Exception as exc:  # noqa: BLE001
                 log.debug("全页截图失败：%s", exc)
 
