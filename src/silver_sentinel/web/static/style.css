@@ -2005,6 +2005,13 @@ td.clip { max-width: 380px; }
     transition: width 180ms var(--ease), box-shadow 180ms var(--ease);
   }
   .app { grid-template-columns: 62px minmax(0, 1fr); }
+  /* 侧栏 absolute 脱离文档流后，grid 里只剩 main 一个流内元素，
+     它会被自动塞进第一列（62px）导致主区塌成窄条。必须显式指定第二列。 */
+  .main { grid-column: 2; }
+  /* 平板多为触摸屏：侧栏折叠按钮放大到 36px 触摸目标（原 22px 偏小）。
+     mini 态下的 absolute 定位不变，仍位于图标条顶部。 */
+  .side-toggle { width: 36px; height: 36px; }
+  .side-toggle svg { width: 16px; height: 16px; }
   .brand { padding: 0 0 20px; justify-content: center; }
   .brand-text { display: none; }
   .nav-item { justify-content: center; padding: 0; height: 40px; }
@@ -2040,6 +2047,8 @@ td.clip { max-width: 380px; }
   .kpi:nth-child(odd):last-child { grid-column: span 2; border-bottom: 0; }
   .kpi { padding: 15px 16px 13px; }
   .app { grid-template-columns: 1fr; }
+  /* 手机单列布局，main 复位到第一列（覆盖 1180 断点的 grid-column:2） */
+  .main { grid-column: 1; }
 
   /* 手机：主导航改成底部标签栏 */
   .sidebar {
