@@ -174,7 +174,12 @@ class DNSCache:
             return []
         out: list[str] = []
         now = time.time()
-        for domain, row in self._data.items():
+        # 探测是多线程的（workers=16），set() 会并发写 _data。这里必须持锁迭代，
+        # 否则线上会随机抛 "dictionary changed size during iteration" 并被上层吞掉，
+        # 导致同源反查静默漏结果。先复制快照再遍历，锁持有时间最短。
+        with self._lock:
+            snapshot = list(self._data.items())
+        for domain, row in snapshot:
             if now - row.get("ts", 0) > self.ttl:
                 continue
             if ip in (row.get("a") or []):

@@ -427,6 +427,7 @@ class WebSandbox:
         self._spawned_driver_pids: set[int] = set()
         # 孤儿收割节流：避免每次取证都 ps 全进程表。
         self._last_reap: float = 0.0
+        self._last_zombie_scan: float = 0.0
 
     def _maybe_recycle(self) -> None:
         """到点就把浏览器换掉。只在单线程取证循环里调用，无并发风险。"""
@@ -811,6 +812,76 @@ class WebSandbox:
 
         return obs
 
+    def reap_zombie_children(self) -> int:
+        """回收本服务的僵尸子进程（defunct），返回回收数量。
+
+        2026-12-03 生产事故根因：Playwright driver(node) 退出后变成僵尸，
+        父进程没 wait()，1.7 小时累积 128 个。僵尸的 cmdline 是空的
+        （`[node-MainThread] <defunct>`），下面按 cmdline 匹配活 driver 的
+        逻辑一个都清不掉；内核为它们保留 pidfd/进程表项，最终 fd 撞到
+        1024 上限 → `Too many open files` → 浏览器起不来 → 连续失败 exit(3)
+        → systemd 重启。重启只是把僵尸交给 init 收割，症状掩盖了根因。
+
+        waitpid(WNOHANG) 只回收已经退出的直接子进程，不阻塞、不误伤活进程。
+        """
+        reaped = 0
+        # 只回收本实例亲自记录过的 driver pid，绝不 wait 别的模块的子进程
+        # （APK 分析、bulk 下载等有自己的 wait 逻辑，抢先 wait 会让它们报错）。
+        for pid in list(self._spawned_driver_pids):
+            if pid == self._driver_pid:
+                continue  # 当前活跃 driver，别动
+            try:
+                got, _status = os.waitpid(pid, os.WNOHANG)
+            except (ChildProcessError, OSError):
+                got = 0
+            if got > 0:
+                reaped += 1
+                self._spawned_driver_pids.discard(pid)
+            elif not _process_alive(pid):
+                # 进程已死但 wait 失败（已被别的路径回收），也从集合移除，
+                # 免得这个只增不减的 set 本身变成另一处泄漏
+                self._spawned_driver_pids.discard(pid)
+        # 兜底：集合里可能残留本进程早期版本启动、没有记录的 driver pid。
+        # 通过 /proc 找出「父=本服务、comm 是 defunct 的 node」再精确 wait。
+        # 全 /proc 扫描偏重，60s 节流一次；集合回收每次都做（很轻）。
+        now = time.monotonic()
+        if now - self._last_zombie_scan < 60:
+            if reaped:
+                self.stats["zombies_reaped"] = self.stats.get("zombies_reaped", 0) + reaped
+            return reaped
+        self._last_zombie_scan = now
+        try:
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                pid = int(entry)
+                if pid == self._driver_pid or pid in self._spawned_driver_pids:
+                    continue
+                try:
+                    stat = open(f"/proc/{pid}/stat", encoding="utf-8").read()
+                    fields = stat.rsplit(")", 1)[1].split()
+                    state, ppid = fields[0], int(fields[1])
+                except (OSError, IndexError, ValueError):
+                    continue
+                if state != "Z" or ppid != os.getpid():
+                    continue
+                try:
+                    comm = open(f"/proc/{pid}/comm", encoding="utf-8").read().strip()
+                except OSError:
+                    continue
+                if comm.startswith("node"):
+                    try:
+                        got, _ = os.waitpid(pid, os.WNOHANG)
+                        if got > 0:
+                            reaped += 1
+                    except (ChildProcessError, OSError):
+                        pass
+        except OSError:
+            pass
+        if reaped:
+            self.stats["zombies_reaped"] = self.stats.get("zombies_reaped", 0) + reaped
+        return reaped
+
     def reap_orphan_drivers(self) -> int:
         """收割本服务遗留的孤儿 Playwright driver，返回清理组数。
 
@@ -821,6 +892,9 @@ class WebSandbox:
         只认本服务的直接子进程，按 PID 精确清理，不按名字扫全系统，绝不
         误伤服务自身或其它项目。频率低（每次取证一次，ps 开销可忽略）。
         """
+        # 先回收僵尸：它们的 cmdline 为空，下面的字符串匹配清不掉，
+        # 但正是它们占着 pidfd 把 fd 耗尽。必须在扫活孤儿之前处理。
+        self.reap_zombie_children()
         keep = self._driver_pid or 0
         try:
             out = os.popen("ps -eo pid=,ppid=,args= 2>/dev/null").read()

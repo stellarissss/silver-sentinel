@@ -8,7 +8,29 @@ const REPORT = {
   data: null,
   built: null,
   loading: false,
+  seq: 0,       // preview 请求序号，防止渠道快速切换时旧响应覆盖
 };
+
+/* 剪贴板兜底：HTTP（非 localhost）下 navigator.clipboard 是 undefined，
+   直接用会抛异常导致「复制正文」静默失灵。降级到 execCommand。 */
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) { /* 落到兜底 */ }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text || "";
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+    document.body.appendChild(ta);
+    ta.focus(); ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch (e) { return false; }
+}
 
 const FILL_LABEL = { auto: "可自动填充", semi: "半自动填充", mailto: "生成邮件", guide: "人工填写" };
 const CAPTCHA_LABEL = { image: "图形验证码", slider: "滑块验证", turnstile: "人机校验", none: "" };
@@ -19,6 +41,7 @@ function extReady() {
 }
 
 async function mountReport(assetId) {
+  REPORT.seq++; // 作废上一次资产还在飞的请求
   REPORT.assetId = assetId;
   REPORT.channelId = "";
   REPORT.built = null;
@@ -31,13 +54,16 @@ async function mountReport(assetId) {
 async function loadReportPreview(channelId) {
   const box = $("#report-panel");
   if (!box) return;
+  const seq = ++REPORT.seq;
   box.innerHTML = `<div class="empty"><span class="spinner"></span>准备材料</div>`;
   try {
     const data = await api(`/api/report/preview?asset_id=${REPORT.assetId}&channel=${encodeURIComponent(channelId)}`);
+    if (seq !== REPORT.seq) return; // 又切了渠道/资产，丢弃旧响应
     REPORT.data = data;
     REPORT.channelId = data.channel.id;
     renderReportPanel();
   } catch (e) {
+    if (seq !== REPORT.seq) return;
     box.innerHTML = `<div class="empty">${escapeHtml(e.message)}</div>`;
   }
 }
@@ -101,15 +127,27 @@ function renderReportPanel() {
   $("#btn-build").addEventListener("click", () => buildReport(true));
   $("#btn-download").addEventListener("click", () => buildReport(false));
   $("#btn-copy-body").addEventListener("click", async () => {
-    await navigator.clipboard.writeText(ta.value);
-    toast("正文已复制");
+    const ok = await copyText(ta.value);
+    toast(ok ? "正文已复制" : "复制失败，请手动选中文本复制");
   });
 }
 
 async function buildReport(openAfter) {
+  if (REPORT.loading) return; // 防重复点击并发建包
   const bodyEl = $("#report-body");
   const btn = $("#btn-build");
+  const dl = $("#btn-download");
+  REPORT.loading = true;
   if (btn) btn.disabled = true;
+  if (dl) dl.disabled = true;
+
+  // 弹窗必须在用户手势内同步打开，否则 await 之后浏览器会拦截。
+  // 先开一个空白页拿引用，生成完再把真实举报页地址写进去。
+  let previewWin = null;
+  if (openAfter && !extReady()) {
+    try { previewWin = window.open("about:blank", "_blank", "noopener"); } catch (e) { previewWin = null; }
+  }
+
   $("#report-result").innerHTML = `<div class="empty"><span class="spinner"></span>正在生成证据包（PDF + ZIP + 哈希）</div>`;
   try {
     const r = await api("/api/report/build", {
@@ -123,15 +161,18 @@ async function buildReport(openAfter) {
       }),
     });
     REPORT.built = r;
-    renderBuilt(r, openAfter);
+    renderBuilt(r, openAfter, previewWin);
   } catch (e) {
+    if (previewWin) previewWin.close();
     $("#report-result").innerHTML = `<div class="empty">${escapeHtml(e.message)}</div>`;
   } finally {
+    REPORT.loading = false;
     if (btn) btn.disabled = false;
+    if (dl) dl.disabled = false;
   }
 }
 
-function renderBuilt(r, openAfter) {
+function renderBuilt(r, openAfter, previewWin) {
   const kb = (r.size / 1024).toFixed(0);
   const hasExt = extReady();
   $("#report-result").innerHTML = `
@@ -154,18 +195,24 @@ function renderBuilt(r, openAfter) {
     </div>`;
 
   $("#btn-open-fill").addEventListener("click", () => openAndFill(r, hasExt));
-  if (openAfter) openAndFill(r, hasExt);
+  if (openAfter) openAndFill(r, hasExt, previewWin);
 }
 
-async function openAndFill(r, hasExt) {
+async function openAndFill(r, hasExt, existingWin) {
   if (hasExt) {
     window.postMessage({ type: "SS_OPEN_REPORT", code: r.code, url: r.entry_url }, location.origin);
     toast("已请求扩展打开举报页");
     return;
   }
-  await navigator.clipboard.writeText(r.body).catch(() => {});
-  window.open(r.entry_url, "_blank", "noopener");
-  toast("已打开举报页，正文已复制；证据包在下载目录");
+  const ok = await copyText(r.body);
+  // 复用手势内已经打开的窗口，避免 await 后被弹窗拦截器拦掉
+  if (existingWin && !existingWin.closed) {
+    try { existingWin.location.href = r.entry_url; }
+    catch (e) { window.open(r.entry_url, "_blank", "noopener"); }
+  } else {
+    window.open(r.entry_url, "_blank", "noopener");
+  }
+  toast(ok ? "已打开举报页，正文已复制" : "已打开举报页，请手动复制正文");
 }
 
 /* 扩展把「已提交／失败」回报过来，这里登记回执 */

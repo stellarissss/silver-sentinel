@@ -181,6 +181,21 @@ async function api(path, options = {}) {
   return data;
 }
 
+/* 请求序号：快速切换筛选/翻页/点开不同资产时，旧响应后到会覆盖新状态。
+   每个通道自增一个 token，只有最新一次的结果才允许写入界面。 */
+const _reqSeq = Object.create(null);
+function nextSeq(channel) {
+  _reqSeq[channel] = (_reqSeq[channel] || 0) + 1;
+  return _reqSeq[channel];
+}
+function isCurrent(channel, seq) {
+  return _reqSeq[channel] === seq;
+}
+function renderError(box, e) {
+  if (box) box.innerHTML = `<div class="empty">加载失败：${escapeHtml((e && e.message) || e)}
+    <button class="btn ghost sm" onclick="location.reload()">重新加载</button></div>`;
+}
+
 function badge(verdict) {
   return `<span class="badge ${escapeHtml(verdict)}">${escapeHtml(VERDICT_LABEL[verdict] || verdict)}</span>`;
 }
@@ -340,10 +355,23 @@ async function loadHealth() {
 }
 
 async function loadOverview() {
-  const [s, risk] = await Promise.all([
-    api("/api/stats"),
-    api("/api/risk").catch(() => null),
-  ]);
+  const seq = nextSeq("overview");
+  let s, risk;
+  try {
+    [s, risk] = await Promise.all([
+      api("/api/stats"),
+      api("/api/risk").catch(() => null), // 风险指数非关键，失败不影响主面板
+    ]);
+  } catch (e) {
+    if (!isCurrent("overview", seq)) return;
+    renderError($("#kpis"), e);
+    ["#verdict-chart", "#category-chart", "#top-assets"].forEach(sel => {
+      const el = $(sel); if (el) el.innerHTML = "";
+    });
+    toast(`概览加载失败：${e.message}`);
+    return;
+  }
+  if (!isCurrent("overview", seq)) return;
 
   const cov = s.evidence_coverage || {};
   const kpis = [
@@ -396,7 +424,12 @@ async function loadOverview() {
       const sel = $("#filter-tier");
       state.assetTier = "all";
       state.assetOffset = 0;
+      // 清掉上次的判定/搜索条件，否则跳过去是对不上号的空表
+      state.verdict = ""; state.query = "";
+      const vSel = $("#filter-verdict"); const qEl = $("#filter-q");
       if (sel) sel.value = "all";
+      if (vSel) vSel.value = "";
+      if (qEl) qEl.value = "";
       switchView("assets");
       loadAssets();
     });
@@ -733,6 +766,7 @@ const ASSET_COLUMNS = [
 ];
 
 async function loadAssets() {
+  const seq = nextSeq("assets");
   const params = new URLSearchParams({
     tier: state.assetTier,
     sort: state.assetSort,
@@ -747,6 +781,7 @@ async function loadAssets() {
   const box = $("#asset-table");
   try {
     const data = await api(`/api/assets?${params.toString()}`);
+    if (!isCurrent("assets", seq)) return; // 旧筛选/翻页的迟到响应，丢弃
 
     // 翻页翻过头（比如换了筛选）就退回第一页，别让用户对着空表发愣
     if (!data.items.length && data.total > 0 && state.assetOffset > 0) {
@@ -762,8 +797,12 @@ async function loadAssets() {
       btn.addEventListener("click", () => {
         state.assetTier = btn.dataset.tierJump;
         state.assetOffset = 0;
-        const sel = $("#filter-tier");
+        // 统计行跳转是"看这个分类全部"，不该带着上次的判定/搜索
+        state.verdict = ""; state.query = "";
+        const sel = $("#filter-tier"); const vSel = $("#filter-verdict"); const qEl = $("#filter-q");
         if (sel) sel.value = state.assetTier;
+        if (vSel) vSel.value = "";
+        if (qEl) qEl.value = "";
         loadAssets();
       });
     });
@@ -814,7 +853,12 @@ async function loadAssets() {
       loadAssets();
     }));
   } catch (e) {
-    box.innerHTML = `<div class="empty">${escapeHtml(e.message)}</div>`;
+    if (!isCurrent("assets", seq)) return;
+    renderError(box, e);
+    // 失败时清掉上一次的总数与页码，避免「共 12 项」和当前筛选对不上
+    const meta = $("#asset-meta"); const pager = $("#asset-pager");
+    if (meta) meta.innerHTML = "";
+    if (pager) pager.innerHTML = "";
   }
 }
 
@@ -1082,8 +1126,10 @@ function renderDecoyCard(d) {
 /* ---------------- 详情抽屉 ---------------- */
 
 async function openAsset(id) {
+  const seq = nextSeq("asset");
   try {
     const a = await api(`/api/assets/${id}`);
+    if (!isCurrent("asset", seq)) return; // 已点开另一条，丢弃旧详情
     state.currentAsset = a;
 
     $("#drawer-title").textContent = `${KIND_LABEL[a.kind] || a.kind} · ${a.tier_label || a.tier}`;
@@ -1186,7 +1232,7 @@ async function openAsset(id) {
     $("#drawer").classList.add("show");
     $("#drawer-mask").classList.add("show");
   } catch (e) {
-    toast(e.message);
+    if (isCurrent("asset", seq)) toast(e.message);
   }
 }
 
@@ -1460,7 +1506,18 @@ async function loadClusters() {
 }
 
 async function loadWatch() {
-  const [w, runs] = await Promise.all([api("/api/watch"), api("/api/runs")]);
+  const seq = nextSeq("watch");
+  let w, runs;
+  try {
+    [w, runs] = await Promise.all([api("/api/watch"), api("/api/runs")]);
+  } catch (e) {
+    if (!isCurrent("watch", seq)) return;
+    renderError($("#watch-list"), e);
+    const rl = $("#run-list"); if (rl) rl.innerHTML = "";
+    toast(`监控页加载失败：${e.message}`);
+    return;
+  }
+  if (!isCurrent("watch", seq)) return;
 
   const changed = w.items.filter(t => (t.change_count || 0) > 0).length;
   const failed = w.items.filter(t => (t.fail_count || 0) > 0).length;
@@ -1492,9 +1549,15 @@ async function loadWatch() {
 
   $$("#watch-list [data-del]").forEach(btn => btn.addEventListener("click", async (ev) => {
     ev.stopPropagation();
-    await api(`/api/watch/${btn.dataset.del}`, { method: "DELETE" });
-    toast("已删除");
-    loadWatch();
+    btn.disabled = true;
+    try {
+      await api(`/api/watch/${btn.dataset.del}`, { method: "DELETE" });
+      toast("已删除");
+      loadWatch();
+    } catch (e) {
+      btn.disabled = false;
+      toast(`删除失败：${e.message}`);
+    }
   }));
   $$("#watch-list [data-watch-asset]").forEach(row => row.addEventListener("click", () => {
     openAsset(row.dataset.watchAsset);

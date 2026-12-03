@@ -167,3 +167,42 @@ def test_close_kills_stale_driver_when_stop_fails(monkeypatch):
     assert box._playwright is None
     assert box._owner_thread is None
     assert box.available is False
+
+
+def test_zombie_reaping_waits_recorded_drivers_only(monkeypatch):
+    """僵尸 driver 必须被 waitpid 回收，且只回收本实例记录过的、非活跃的 pid。
+
+    2026-12-03 事故：driver 退出成僵尸，cmdline 为空导致按名字的 reap 清不掉，
+    1.7h 累积 128 个、fd 撞 1024 → Too many open files → exit(3) 重启。
+    """
+    box = WebSandbox()
+    me = os.getpid()
+    dead1, dead2, active = me + 101, me + 102, me + 103
+    box._spawned_driver_pids = {dead1, dead2, active}
+    box._driver_pid = active
+    box._last_zombie_scan = time.monotonic()  # 跳过 /proc 全扫描，只测集合回收
+
+    waited: list[int] = []
+    def fake_waitpid(pid, flags):
+        waited.append(pid)
+        if pid in (dead1, dead2):
+            return (pid, 0)
+        raise ChildProcessError()  # 活跃 driver 不是僵尸
+
+    monkeypatch.setattr(os, "waitpid", fake_waitpid)
+    n = box.reap_zombie_children()
+    assert n == 2, "两个已退出的 driver 应被回收"
+    assert dead1 in waited and dead2 in waited
+    assert active not in waited, "活跃 driver 不能被 wait"
+    assert box._spawned_driver_pids == {active}, "已回收的 pid 应从集合移除，不能只增不减"
+    assert box.stats.get("zombies_reaped") == 2
+
+
+def test_reap_orphans_calls_zombie_reaper(monkeypatch):
+    """reap_orphan_drivers 必须先回收僵尸，否则 cmdline 为空的 defunct 永远清不掉。"""
+    box = WebSandbox()
+    called = []
+    monkeypatch.setattr(box, "reap_zombie_children", lambda: called.append(1) or 0)
+    monkeypatch.setattr(os, "popen", lambda cmd: _FakePopen(""))
+    box.reap_orphan_drivers()
+    assert called, "收割孤儿前应先回收僵尸子进程"

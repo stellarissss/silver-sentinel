@@ -63,28 +63,113 @@
     });
   } catch (e) {}
 
-  /* ---------------------------------------------------------- 侧栏折叠 */
-  // 窄屏（<=1180px）时 CSS 已经强制成图标条，这里只管宽屏的手动收起
+  /* ---------------------------------------------------------- 侧栏折叠
+     三档统一状态机：
+     - 宽屏(>1180)：data-side=mini|full 控制 60/218px（就地收放）
+     - 窄屏(861~1180) 与手机(<=860)：.sidebar.wide 控制覆盖式展开/收起
+     之前的 bug：窄屏 CSS 用 :root{--sidebar-w:62px} 覆盖了 [data-side]，
+     按钮点了属性变了、宽度没变，看起来就是「按钮坏了」。现在宽窄屏各管各的。 */
   const SIDE_KEY = "ss-side";
+  const sidebar = $("#sidebar");
+  const backdrop = $("#nav-backdrop");
+  const menuBtn = $("#btn-menu");
+  const mqPhone = matchMedia("(max-width: 860px)");
+  const mqNarrow = matchMedia("(max-width: 1180px)");
+  const isCompact = () => mqNarrow.matches;
 
-  function applySide(mini) {
-    root.setAttribute("data-side", mini ? "mini" : "full");
-    try { localStorage.setItem(SIDE_KEY, mini ? "mini" : "full"); } catch (e) {}
+  function syncSideBtn() {
     const btn = $("#btn-side");
+    const expanded = isCompact()
+      ? (sidebar && sidebar.classList.contains("wide"))
+      : root.getAttribute("data-side") !== "mini";
     if (btn) {
-      const label = mini ? "展开侧栏（Ctrl+B）" : "收起侧栏（Ctrl+B）";
-      btn.title = label;
-      btn.setAttribute("aria-label", label);
-      btn.setAttribute("aria-expanded", mini ? "false" : "true");
+      btn.title = (expanded ? "收起" : "展开") + "侧栏（Ctrl+B）";
+      btn.setAttribute("aria-label", btn.title);
+      btn.setAttribute("aria-expanded", expanded ? "true" : "false");
+    }
+    if (menuBtn) {
+      menuBtn.title = (expanded ? "收起" : "展开") + "导航菜单";
+      menuBtn.setAttribute("aria-label", menuBtn.title);
+      menuBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
     }
   }
 
+  // 展开态在窄屏才用 .wide；宽屏用 data-side。切档时清掉另一档的状态，避免残留。
+  function setSideOpen(open) {
+    if (isCompact()) {
+      if (sidebar) sidebar.classList.toggle("wide", open);
+      if (backdrop) backdrop.classList.toggle("show", open && mqPhone.matches);
+      document.body.classList.toggle("nav-open", open && mqPhone.matches);
+    } else {
+      root.setAttribute("data-side", open ? "full" : "mini");
+      try { localStorage.setItem(SIDE_KEY, open ? "full" : "mini"); } catch (e) {}
+      if (sidebar) sidebar.classList.remove("wide");
+      if (backdrop) backdrop.classList.remove("show");
+      document.body.classList.remove("nav-open");
+    }
+    syncSideBtn();
+  }
+  function toggleSide() {
+    // currentOpen = 当前是否已展开；直接切到相反态，不要再取反一次
+    const currentOpen = isCompact()
+      ? !!(sidebar && sidebar.classList.contains("wide"))
+      : root.getAttribute("data-side") !== "mini";
+    setSideOpen(!currentOpen);
+  }
+
+  // 宽屏恢复用户上次选择；窄屏每次进入都默认收起（覆盖式菜单不该常驻）
   let sideMini = false;
   try { sideMini = localStorage.getItem(SIDE_KEY) === "mini"; } catch (e) {}
-  applySide(sideMini);
+  if (!isCompact()) root.setAttribute("data-side", sideMini ? "mini" : "full");
+  syncSideBtn();
+
+  // 视口跨档时重置到该档的合理默认，避免宽屏 mini 状态泄漏到窄屏
+  function onBreakpointChange() {
+    if (isCompact()) {
+      if (sidebar) sidebar.classList.remove("wide");
+      if (backdrop) backdrop.classList.remove("show");
+      document.body.classList.remove("nav-open");
+    } else {
+      root.setAttribute("data-side", sideMini ? "mini" : "full");
+      if (sidebar) sidebar.classList.remove("wide");
+      if (backdrop) backdrop.classList.remove("show");
+      document.body.classList.remove("nav-open");
+    }
+    syncSideBtn();
+  }
+  for (const mq of [mqNarrow, mqPhone]) {
+    if (mq.addEventListener) mq.addEventListener("change", onBreakpointChange);
+    else if (mq.addListener) mq.addListener(onBreakpointChange);
+  }
 
   const sideBtn = $("#btn-side");
-  if (sideBtn) sideBtn.addEventListener("click", () => applySide(root.getAttribute("data-side") !== "mini"));
+  if (sideBtn) sideBtn.addEventListener("click", toggleSide);
+  if (menuBtn) menuBtn.addEventListener("click", toggleSide);
+  if (backdrop) backdrop.addEventListener("click", () => setSideOpen(false));
+
+  // 窄屏点导航项后自动收起覆盖菜单，免得挡住内容
+  $$(".nav-item").forEach(item => item.addEventListener("click", () => {
+    if (isCompact() && sidebar && sidebar.classList.contains("wide")) setSideOpen(false);
+  }));
+
+  // 手机底栏是横向滚动的，切换视图后把当前项滚进视野，避免它停在屏幕外
+  // （10 个图标塞不进 390px，用户不该自己去找当前页在哪）。
+  function revealActiveNav() {
+    if (!mqPhone.matches) return;
+    const nav = $(".nav");
+    const active = $(".nav-item.active");
+    if (!nav || !active) return;
+    const nr = nav.getBoundingClientRect();
+    const ar = active.getBoundingClientRect();
+    if (ar.left < nr.left + 4 || ar.right > nr.right - 4) {
+      nav.scrollTo({ left: active.offsetLeft - nav.clientWidth / 2 + active.clientWidth / 2, behavior: "smooth" });
+    }
+  }
+  const navObs = new MutationObserver(revealActiveNav);
+  $$(".nav-item").forEach(item => navObs.observe(item, { attributes: true, attributeFilter: ["class"] }));
+  revealActiveNav();
+
+  window.ssToggleSide = toggleSide;
 
   /* ---------------------------------------------------------- 请求进度线 */
   const line = $("#topline");
@@ -376,7 +461,7 @@
 
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
       e.preventDefault();
-      applySide(root.getAttribute("data-side") !== "mini");
+      window.ssToggleSide && window.ssToggleSide();
       return;
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {

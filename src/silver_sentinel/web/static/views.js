@@ -184,6 +184,23 @@ function connectStream() {
         }
       }
     });
+    sse.addEventListener("gap", (ev) => {
+      // 事件总线溢出、丢了一截：8s 轮询会补回完整列表，这里给个轻量提示，
+      // 免得用户以为实时流一直是最新的、其实中间漏了几条。
+      try {
+        const d = JSON.parse(ev.data);
+        const missed = Math.max(0, (d.now || 0) - (d.cursor || 0));
+        if (state.view === "discover" && missed > 0) {
+          const hint = $("#discover-live");
+          if (hint) {
+            hint.textContent = `实时流补采中（漏 ${missed} 条）`;
+            hint.className = "hint warn";
+            setTimeout(() => { hint.textContent = "实时推送中"; hint.className = "hint"; }, 9000);
+          }
+          loadDiscoverFeed(); // 立刻补一次，不等下一轮轮询
+        }
+      } catch (e) {}
+    });
     sse.addEventListener("cycle", () => {
       if (state.view === "ops") loadOps();
     });
@@ -477,6 +494,19 @@ window.addEventListener("ss:theme", () => {
   } catch (e) {}
 });
 
+// 窗口缩放/跨屏拖动 DPR 变化后，画布位图和坐标换算都要重算，
+// 否则 canvas 被 CSS 拉伸、点击坐标错位。用 rAF 合帧避免 resize 抖动。
+let _graphResizeRaf = 0;
+window.addEventListener("resize", () => {
+  if (_graphResizeRaf) return;
+  _graphResizeRaf = requestAnimationFrame(() => {
+    _graphResizeRaf = 0;
+    try {
+      if (graphState && graphState.nodes && graphState.nodes.length) drawGraph();
+    } catch (e) {}
+  });
+});
+
 function shortLabel(node) {
   const raw = String(node.label || node.id || "");
   const value = raw.includes(":") ? raw.split(":").slice(1).join(":") : raw;
@@ -509,20 +539,29 @@ function bindGraphEvents(canvas) {
     return best;
   };
 
-  canvas.addEventListener("mousedown", (ev) => {
-    const p = toWorld(ev);
+  // 统一的指针逻辑：mouse 与 touch 共用。用 Pointer Events 覆盖触屏拖拽，
+  // graphState.moved 记录本次按下是否真的移动过，松手时据此抑制误触 click。
+  const startAt = (x, y) => {
+    const p = toWorld({ clientX: x, clientY: y });
     const node = pick(p.x, p.y);
+    graphState.moved = false;
+    graphState.startXY = { x, y };
     if (node) {
       node.fixed = true;
       graphState.dragging = node;
     } else {
       graphState.panning = true;
-      graphState.last = { x: ev.clientX, y: ev.clientY };
+      graphState.last = { x, y };
     }
-  });
-
-  canvas.addEventListener("mousemove", (ev) => {
-    const p = toWorld(ev);
+  };
+  const moveAt = (x, y, hoverOnly) => {
+    const p = toWorld({ clientX: x, clientY: y });
+    if (graphState.dragging || graphState.panning) {
+      if (graphState.startXY &&
+          Math.hypot(x - graphState.startXY.x, y - graphState.startXY.y) > 4) {
+        graphState.moved = true;
+      }
+    }
     if (graphState.dragging) {
       graphState.dragging.x = p.x;
       graphState.dragging.y = p.y;
@@ -531,28 +570,27 @@ function bindGraphEvents(canvas) {
       return;
     }
     if (graphState.panning) {
-      graphState.offsetX += ev.clientX - graphState.last.x;
-      graphState.offsetY += ev.clientY - graphState.last.y;
-      graphState.last = { x: ev.clientX, y: ev.clientY };
+      graphState.offsetX += x - graphState.last.x;
+      graphState.offsetY += y - graphState.last.y;
+      graphState.last = { x, y };
       drawGraph();
       return;
     }
-    const node = pick(p.x, p.y);
-    graphState.hover = node ? node.id : null;
-    canvas.style.cursor = node ? "pointer" : "grab";
-    drawGraph();
-  });
-
+    if (hoverOnly) {
+      const node = pick(p.x, p.y);
+      graphState.hover = node ? node.id : null;
+      canvas.style.cursor = node ? "pointer" : "grab";
+      drawGraph();
+    }
+  };
   const release = () => {
     if (graphState.dragging) graphState.dragging.fixed = false;
     graphState.dragging = null;
     graphState.panning = false;
   };
-  canvas.addEventListener("mouseup", release);
-  canvas.addEventListener("mouseleave", () => { release(); graphState.hover = null; drawGraph(); });
-
-  canvas.addEventListener("click", (ev) => {
-    const p = toWorld(ev);
+  const tapAt = (x, y) => {
+    if (graphState.moved) { graphState.moved = false; return; }
+    const p = toWorld({ clientX: x, clientY: y });
     const node = pick(p.x, p.y);
     if (!node) return;
     if (node.type === "domain" || node.type === "apk" || node.type === "url") {
@@ -560,7 +598,61 @@ function bindGraphEvents(canvas) {
     } else {
       toast(`${node.type}：${node.label || node.id}`);
     }
-  });
+  };
+
+  // 鼠标（保留 hover 反馈）
+  canvas.addEventListener("mousedown", (ev) => startAt(ev.clientX, ev.clientY));
+  canvas.addEventListener("mousemove", (ev) => moveAt(ev.clientX, ev.clientY, true));
+  canvas.addEventListener("mouseup", release);
+  canvas.addEventListener("mouseleave", () => { release(); graphState.hover = null; drawGraph(); });
+  canvas.addEventListener("click", (ev) => tapAt(ev.clientX, ev.clientY));
+
+  // 触摸：拖拽平移 / 双指缩放 / 点按开节点
+  let touchDist = 0;
+  let pinchScale = 1;
+  canvas.addEventListener("touchstart", (ev) => {
+    if (ev.touches.length === 1) {
+      startAt(ev.touches[0].clientX, ev.touches[0].clientY);
+    } else if (ev.touches.length === 2) {
+      release(); // 双指时取消单指拖拽
+      touchDist = Math.hypot(
+        ev.touches[0].clientX - ev.touches[1].clientX,
+        ev.touches[0].clientY - ev.touches[1].clientY);
+      pinchScale = graphState.scale;
+      graphState.moved = true; // 缩放结束不当成点按
+    }
+  }, { passive: true });
+  canvas.addEventListener("touchmove", (ev) => {
+    if (ev.touches.length === 1) {
+      moveAt(ev.touches[0].clientX, ev.touches[0].clientY, false);
+      ev.preventDefault();
+    } else if (ev.touches.length === 2) {
+      const d = Math.hypot(
+        ev.touches[0].clientX - ev.touches[1].clientX,
+        ev.touches[0].clientY - ev.touches[1].clientY);
+      if (touchDist > 0) {
+        const cx = (ev.touches[0].clientX + ev.touches[1].clientX) / 2;
+        const cy = (ev.touches[0].clientY + ev.touches[1].clientY) / 2;
+        const rect = canvas.getBoundingClientRect();
+        const mx = cx - rect.left; const my = cy - rect.top;
+        const next = Math.max(0.25, Math.min(3.5, pinchScale * (d / touchDist)));
+        graphState.offsetX = mx - (mx - graphState.offsetX) * (next / graphState.scale);
+        graphState.offsetY = my - (my - graphState.offsetY) * (next / graphState.scale);
+        graphState.scale = next;
+        drawGraph();
+      }
+      ev.preventDefault();
+    }
+  }, { passive: false });
+  const endTouch = (ev) => {
+    const wasPinch = ev.touches.length > 0;
+    const t = ev.changedTouches[0];
+    release();
+    if (!wasPinch && t && !graphState.moved) tapAt(t.clientX, t.clientY);
+    if (ev.touches.length === 0) { touchDist = 0; graphState.moved = false; }
+  };
+  canvas.addEventListener("touchend", endTouch);
+  canvas.addEventListener("touchcancel", () => { release(); touchDist = 0; });
 
   canvas.addEventListener("wheel", (ev) => {
     ev.preventDefault();

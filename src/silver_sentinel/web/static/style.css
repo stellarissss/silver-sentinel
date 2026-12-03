@@ -1992,8 +1992,19 @@ td.clip { max-width: 380px; }
 }
 
 /* ================================================================ 响应式 */
+/* 窄屏（<=1180）侧栏默认收成图标条，但按钮必须仍能把它展开成覆盖式菜单。
+   关键：不要再在这里用 :root{--sidebar-w} 去压 [data-side] 的变量——那正是
+   「按钮点了没反应」的根因。改为让 .sidebar 自己按 data-side 决定宽度，
+   展开时用 absolute 覆盖内容，不挤压主区。 */
 @media (max-width: 1180px) {
-  :root { --sidebar-w: 62px; --gutter: 26px; }
+  :root { --gutter: 26px; }
+  .sidebar {
+    position: absolute;
+    top: 0; bottom: 0;
+    width: 62px;
+    transition: width 180ms var(--ease), box-shadow 180ms var(--ease);
+  }
+  .app { grid-template-columns: 62px minmax(0, 1fr); }
   .brand { padding: 0 0 20px; justify-content: center; }
   .brand-text { display: none; }
   .nav-item { justify-content: center; padding: 0; height: 40px; }
@@ -2001,14 +2012,27 @@ td.clip { max-width: 380px; }
   .nav-item .dot { position: absolute; top: 8px; right: 14px; margin: 0; }
   .side-status, .side-foot { display: none; }
   .nav-item.active::before { top: 10px; bottom: 10px; }
+  /* 窄屏手动展开：覆盖式浮层，显示文字标签 */
+  .sidebar.wide {
+    width: 218px;
+    box-shadow: 6px 0 24px rgb(0 0 0 / 12%);
+  }
+  .sidebar.wide .brand { justify-content: flex-start; padding: 0 20px 22px; }
+  .sidebar.wide .brand-text { display: flex; }
+  .sidebar.wide .side-toggle { position: static; margin-left: auto; }
+  .sidebar.wide .nav-item { justify-content: flex-start; padding: 0 20px; }
+  .sidebar.wide .nav-item > span:not(.ico):not(.dot) { display: inline; }
+  .sidebar.wide .nav-item .dot { position: static; margin-left: auto; }
+  .sidebar.wide .side-status, .sidebar.wide .side-foot { display: flex; }
 }
 
 @media (max-width: 860px) {
   :root { --gutter: 16px; --topbar-h: 52px; }
 
-  /* 顶栏只留图标，标题和按钮抢不出空间 */
-  .topbar-right .btn { padding: 0 8px; font-size: 0; gap: 0; }
-  .topbar-right .btn .ico { width: 15px; height: 15px; }
+  /* 顶栏只留图标；触摸目标放大到 40px，别让手指点不准 */
+  .topbar-right .btn { padding: 0; font-size: 0; gap: 0; width: 40px; height: 40px; justify-content: center; }
+  .topbar-right .btn .ico { width: 17px; height: 17px; }
+  #btn-menu { width: 40px; height: 40px; }
   .kbd-hint { display: none; }
 
   /* 5 个 KPI 落 2 列时，最后一个占满整行，不留半格 */
@@ -2016,11 +2040,14 @@ td.clip { max-width: 380px; }
   .kpi:nth-child(odd):last-child { grid-column: span 2; border-bottom: 0; }
   .kpi { padding: 15px 16px 13px; }
   .app { grid-template-columns: 1fr; }
+
+  /* 手机：主导航改成底部标签栏 */
   .sidebar {
     position: fixed;
     left: 0; right: 0; bottom: 0;
     top: auto;
-    height: 54px;
+    width: auto !important;
+    height: 56px;
     flex-direction: row;
     align-items: center;
     border-right: 0;
@@ -2029,8 +2056,10 @@ td.clip { max-width: 380px; }
     background: color-mix(in srgb, var(--paper) 96%, transparent);
     backdrop-filter: blur(12px);
     z-index: 40;
+    box-shadow: none !important;
+    transition: none;
   }
-  .brand, .side-status, .side-foot { display: none; }
+  .sidebar .brand, .sidebar .side-status, .sidebar .side-foot { display: none !important; }
   .nav {
     flex-direction: row;
     width: 100%;
@@ -2039,9 +2068,54 @@ td.clip { max-width: 380px; }
     scrollbar-width: none;
   }
   .nav::-webkit-scrollbar { display: none; }
-  .nav-item { flex: 1; min-width: 52px; height: 44px; }
+  /* 右侧渐隐：10 个图标塞不进一屏，提示用户底栏可以左右滑 */
+  .sidebar::after {
+    content: "";
+    position: absolute;
+    right: 0; top: 0; bottom: 0;
+    width: 28px;
+    background: linear-gradient(to left, var(--paper), transparent);
+    pointer-events: none;
+  }
+  .sidebar.wide::after { display: none; }
+  .nav-item { flex: 1 0 auto; min-width: 56px; height: 48px; justify-content: center; padding: 0; }
+  .nav-item > span:not(.ico):not(.dot) { display: none !important; }
+  .nav-item .dot { position: absolute; top: 8px; right: 14px; margin: 0; }
   .nav-item.active::before { top: auto; bottom: 0; left: 8px; right: 8px; width: auto; height: 2px; }
-  .main { padding-bottom: 54px; }
+  /* 手机上「侧栏展开」改成顶栏汉堡按钮控制的抽屉 */
+  .sidebar.wide {
+    position: fixed;
+    left: 0; top: 0; bottom: 0;
+    width: 232px !important;
+    height: auto;
+    flex-direction: column;
+    align-items: stretch;
+    border-top: 0;
+    border-right: 1px solid var(--rule);
+    padding: 22px 0 16px;
+    background: var(--paper);
+    z-index: 61;
+    box-shadow: 8px 0 32px rgb(0 0 0 / 20%);
+    overflow-y: auto;
+  }
+  .sidebar.wide .brand { display: flex !important; justify-content: flex-start; padding: 0 20px 22px; }
+  .sidebar.wide .brand-text { display: flex !important; }
+  .sidebar.wide .side-status { display: flex !important; }
+  .sidebar.wide .side-foot { display: flex !important; }
+  .sidebar.wide .nav { flex-direction: column; width: auto; overflow: visible; }
+  .sidebar.wide .nav-item {
+    flex: none; width: 100%; min-width: 0; height: 40px;
+    justify-content: flex-start; padding: 0 20px;
+  }
+  .sidebar.wide .nav-item > span:not(.ico):not(.dot) { display: inline !important; }
+  #nav-backdrop {
+    display: none;
+    position: fixed; inset: 0;
+    background: rgb(0 0 0 / 38%);
+    z-index: 60;
+  }
+  #nav-backdrop.show { display: block; }
+  .main { padding-bottom: 56px; }
   .grid-2 { grid-template-columns: 1fr; }
   .kpi { border-right: 0; border-bottom: 1px solid var(--rule); }
   .kpi .num { font-size: 26px; }
@@ -2053,6 +2127,8 @@ td.clip { max-width: 380px; }
   .rule-item { grid-template-columns: 72px minmax(0, 1fr); }
   .rule-item .rule-w { display: none; }
   .topbar .hint { display: none; }
+  /* 顶栏汉堡按钮：仅手机显示 */
+  #btn-menu { display: grid !important; }
 }
 
 /* ================================================================ 新增组件响应式 */
