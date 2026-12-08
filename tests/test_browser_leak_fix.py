@@ -206,3 +206,49 @@ def test_reap_orphans_calls_zombie_reaper(monkeypatch):
     monkeypatch.setattr(os, "popen", lambda cmd: _FakePopen(""))
     box.reap_orphan_drivers()
     assert called, "收割孤儿前应先回收僵尸子进程"
+
+
+def test_launch_failure_stops_playwright_and_clears_refs(monkeypatch):
+    """launch 失败时必须当场 stop() 已 start 的 playwright，否则每轮泄漏一组 fd。
+
+    2026-12-08 事故：异常路径只置 self._playwright=None 没调 stop()，
+    每次 launch 失败泄漏 pipe+2/socket+2/eventpoll+1（实测 +5fd/轮，gc 救不回），
+    fd 从 655 涨到 1024 → Too many open files → exit(3) → 网站周期性打不开。
+    """
+    calls: list[str] = []
+
+    class FakeChromium:
+        def launch(self, **kw):
+            raise RuntimeError("模拟 Too many open files")
+
+    class FakePW:
+        def stop(self):
+            calls.append("stop")
+
+        @property
+        def chromium(self):
+            return FakeChromium()
+
+    fake = FakePW()
+
+    # 让 sync_playwright().start() 返回我们的假对象
+    import types
+    mod = types.ModuleType("playwright.sync_api")
+    mod.sync_playwright = lambda: types.SimpleNamespace(start=lambda: fake)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", mod)
+
+    box = WebSandbox()
+    box._playwright = None
+    box._browser = None
+    try:
+        box._ensure_browser()
+    except RuntimeError as exc:
+        assert "Too many open files" in str(exc)
+    else:
+        raise AssertionError("launch 失败应抛出 RuntimeError")
+
+    assert "stop" in calls, "异常路径必须调用 playwright.stop() 释放 fd"
+    assert box._playwright is None, "异常后必须清空 playwright 引用"
+    assert box._browser is None, "异常后必须清空 browser 引用"
+    assert box._driver_pid is None, "异常后必须清空 driver pid"
+    assert box.available is False

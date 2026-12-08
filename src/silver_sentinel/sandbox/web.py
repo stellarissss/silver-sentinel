@@ -486,12 +486,34 @@ class WebSandbox:
                 # 「Sync API inside the asyncio loop」，然后永久卡死在这个线程上。
                 # 线上就踩过：浏览器装在 root 的 ~/.cache，服务却以 silver 身份跑，
                 # launch 失败 → 线程被毒化 → 之后每次取证都报这句看不懂的话。
+                #
+                # v1.16.21：原实现只置 self._playwright=None，没调 stop()——每轮
+                # launch 失败泄漏 1 组 driver fd（pipe+2/socket+2/eventpoll+1，
+                # 实测 +5fd/轮，gc 救不回）。fd 逼近 1024 后 launch 更容易失败，
+                # 失败又泄漏更多，形成死亡螺旋，最终 Too many open files →
+                # 连续3次浏览器不可用 → os._exit(3) → 网站周期性打不开。
+                # 必须在置空前当场 stop()：同线程、同锁内调用才安全。
+                stale = getattr(self, "_playwright", None)
+                if stale is not None:
+                    try:
+                        stale.stop()
+                    except Exception:  # noqa: BLE001 stop 自身失败也要继续清理
+                        pass
+                # OS 层兜底：stop() 也可能因线程绑定失败，driver 变孤儿，按 PID 强杀。
+                stale_pid = getattr(self, "_driver_pid", None)
+                if stale_pid and _process_alive(stale_pid):
+                    try:
+                        _kill_process_tree(stale_pid)
+                    except Exception:  # noqa: BLE001
+                        pass
                 self.last_error = (
                     f"{type(exc).__name__}: {exc}"
                     "（检查 PLAYWRIGHT_BROWSERS_PATH 与 `playwright install chromium`）"
                 )[:500]
                 self._playwright = None
                 self._browser = None
+                self._driver_pid = None
+                self._owner_thread = None
                 self.available = False
                 raise RuntimeError(self.last_error) from exc
 
