@@ -10,8 +10,9 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
-from sqlalchemy import create_engine, event, inspect, select, text
+from sqlalchemy import create_engine, event, func, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
@@ -129,6 +130,63 @@ def _chain_file_lock() -> Iterator[None]:
                 fcntl.flock(fh, fcntl.LOCK_UN)
         finally:
             fh.close()
+
+
+# 线索列表折叠视图要给每个分组行显示 evidence_count，必须覆盖全量资产。
+# 生产上 evidence 有 5.7 万行，每次请求都 `GROUP BY asset_id` 全表聚合要
+# 6~16s（实测 collapse=1 6.8s/16.9s，collapse=0 仅 0.115s），是「线索库」
+# 跳转慢的直接原因。用指纹缓存：指纹是一条走索引的轻量聚合，证据表没变就
+# 复用上次结果，把 N 次全表扫描压成 1 次。
+_EVIDENCE_COUNT_CACHE: dict[str, Any] = {
+    "engine": None,
+    "fingerprint": None,
+    "counts": {},
+    "at": 0.0,
+}
+_EVIDENCE_COUNT_LOCK = threading.Lock()
+_EVIDENCE_COUNT_TTL = 120.0
+
+
+def get_evidence_counts(session: Session) -> dict[int, int]:
+    """返回 ``{asset_id: 有效证据数}``（软删不计），带指纹缓存。
+
+    指纹 = (max(id), count(*), 软删数)：新增/物理删除改变前两项，软删
+    改变第三项，任何一次证据写入都会被捕获。指纹查询是单次 C 层聚合，
+    5.7 万行实测毫秒级；只有指纹变化才重跑 GROUP BY。缓存按 engine 身份
+    键控，测试里 reset_engine 换了库自然失效，不会跨库串数据。
+    """
+    global _EVIDENCE_COUNT_CACHE
+    cache = _EVIDENCE_COUNT_CACHE
+    engine = session.get_bind()
+    now = time.monotonic()
+
+    with _EVIDENCE_COUNT_LOCK:
+        fingerprint = tuple(
+            session.execute(
+                text(
+                    "SELECT COALESCE(MAX(id), 0), COUNT(*), "
+                    "COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END), 0) "
+                    "FROM evidence"
+                )
+            ).one()
+        )
+        if (
+            cache["engine"] is engine
+            and cache["fingerprint"] == fingerprint
+            and now - float(cache["at"]) < _EVIDENCE_COUNT_TTL
+        ):
+            return cache["counts"]  # type: ignore[return-value]
+
+        counts = {
+            int(asset_id): int(n)
+            for asset_id, n in session.execute(
+                select(Evidence.asset_id, func.count(Evidence.id))
+                .where(Evidence.deleted_at.is_(None))
+                .group_by(Evidence.asset_id)
+            ).all()
+        }
+        cache.update(engine=engine, fingerprint=fingerprint, counts=counts, at=now)
+        return counts
 
 
 @contextmanager

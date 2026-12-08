@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session, selectinload
 from . import __version__, webauth
 from .analyzers import llm as llm_analyzer
 from .config import settings
-from .db import init_db, session_scope, verify_chain
+from .db import get_evidence_counts, init_db, session_scope, verify_chain
 from .domain import CATEGORY_LABELS, VERDICT_LABELS, utcnow
 from .grouping import OFFLINE_CAPTURE_STATES, OFFLINE_MEMBER_CAP
 from .intake import scan
@@ -818,14 +818,7 @@ def api_assets(
         # 折叠要按 group_key / 前缀族把全量行分组，但每行只需要一个
         # evidence_count 数字：一次 group by 拿到全部计数，不加载关系。
         # 条件与 Asset.evidence 的 primaryjoin 一致，软删 tombstone 不计入。
-        evidence_counts = {
-            int(asset_id): int(n)
-            for asset_id, n in session.execute(
-                select(Evidence.asset_id, func.count(Evidence.id))
-                .where(Evidence.deleted_at.is_(None))
-                .group_by(Evidence.asset_id)
-            ).all()
-        }
+        evidence_counts = get_evidence_counts(session)
         # campaign 是行里唯一还会懒加载的关系；预加载一次消掉 N+1。
         rows = list(session.scalars(stmt.options(selectinload(Asset.campaign))))
         items, group_count = _collapse_rows(
