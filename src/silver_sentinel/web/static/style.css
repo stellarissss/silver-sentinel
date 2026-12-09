@@ -1031,7 +1031,10 @@ table.data td strong, .table-wrap > table td strong { color: var(--ink); font-we
 .note-line { font-size: 11px; color: var(--ink-3); margin-top: 8px; }
 .note-line.ok { color: var(--ok, #2e7d32); }
 .note-line.warn { color: var(--warn, #b26a00); }
+#disclose-panel .form-grid { grid-template-columns: 168px minmax(0, 1fr); }
 #disclose-panel .form-grid input[type="password"] { font-family: var(--mono, monospace); }
+#disclose-panel .form-grid .row input[type="password"] { flex: 1 1 auto; min-width: 0; width: auto; }
+.shrink0 { flex-shrink: 0; }
 
 .kv { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 7px 14px; margin: 0; font-size: 12px; }
 .kv dt { color: var(--ink-3); font-size: 11px; letter-spacing: .02em; }
@@ -2163,6 +2166,7 @@ td.clip { max-width: 380px; }
   .funnel-row { grid-template-columns: 76px minmax(0, 1fr) 48px; }
   .funnel-row .fs-rate { display: none; }
   .form-grid { grid-template-columns: 1fr; gap: 6px 0; }
+  #disclose-panel .form-grid { grid-template-columns: 1fr; }
   .form-grid > label { margin-top: 8px; }
   .ev-cell { flex: 1 1 45%; }
   .pager-info { margin-left: 0; width: 100%; }
