@@ -18,8 +18,24 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from ..config import settings
 from .channels import Channel
 from .harmtype import Harm
+
+# 举报材料末尾的开源署名：一句「材料由公开项目整理，可复核」提升可核查性，
+# 而不是自卖自夸。字数预算极紧，因此压到最短的一行。
+_REPO_CREDIT_ZH = "本材料由开源项目 {name} 整理，取证方法与哈希可在 {url} 复核。"
+_REPO_CREDIT_EN = "Compiled with {name} (open source); methodology and hashes: {url}"
+
+
+def repo_credit(*, en: bool = False) -> str:
+    """仓库署名行；未配置仓库地址时返回空串。"""
+    url = (getattr(settings, "report_repo_url", "") or "").strip()
+    name = (getattr(settings, "report_repo_name", "") or "银发哨兵").strip()
+    if not url:
+        return ""
+    tpl = _REPO_CREDIT_EN if en else _REPO_CREDIT_ZH
+    return tpl.format(name=name, url=url)
 
 # 摘引页面原话时优先命中的词：这些是「对老人说的那句话」，最有说服力
 _QUOTE_HINTS = (
@@ -201,6 +217,9 @@ def brief(ctx: Ctx, channel: Channel) -> str:
         points.append("\n【备案】该域名已被列入工信部违法违规网站名单。")
 
     tail = "\n请核查并依法采取阻断访问、关闭站点等措施。"
+    credit = repo_credit()
+    if credit:
+        tail += "\n" + credit
     return _fit(head, points, tail, channel.body_limit or 500)
 
 
@@ -262,16 +281,25 @@ def detail(ctx: Ctx, channel: Channel) -> str:
                 f"{e.sha256[:24]}…｜{_clip(getattr(e, 'note', '') or '', 50)}"
             )
 
-    lines += [
+    tail = [
         "",
         "四、诉求：请核查上述网址，如确属违法，依法采取阻断访问、下架内容、关闭站点等措施，并将结果反馈举报人。",
         "",
         "说明：本材料依据实际访问记录与公开查询结果整理，所述为可核查事实，不构成法律定性。",
     ]
-    text = "\n".join(lines)
+    credit = repo_credit()
+    if credit:
+        tail.append(credit)
+    tail_text = "\n".join(tail)
+    text = "\n".join(lines) + tail_text
     limit = channel.body_limit or 0
     if limit and len(text) > limit:
-        text = text[: limit - 18] + "\n（材料过长已截断）"
+        # 尾部（诉求+说明+署名）必须保留：裁掉它可能正好裁掉「请做什么」。
+        # 只裁中间的事实段，并留一行提示。
+        marks = "\n（材料过长已截断）"
+        keep = len(tail_text) + len(marks)
+        room = max(limit - keep, 0)
+        text = "\n".join(lines)[:room].rstrip() + marks + "\n" + tail_text
     return text
 
 
@@ -281,6 +309,8 @@ def mail(ctx: Ctx, channel: Channel, abuse_addr: str, domain: str) -> tuple[str,
     subject = f"Abuse report: {domain} — phishing / impersonation of a Chinese government agency"
     cites = [f"  - {e.kind} sha256={e.sha256}" for e in ctx.evidence[:6]]
     quotes = pick_quotes(ctx.page_text, limit=2, width=80)
+    credit_en = repo_credit(en=True)
+    credit_line = f"\n\n{credit_en}" if credit_en else ""
     body = f"""To the Abuse Team,
 
 We are reporting {domain} for hosting a fraudulent website that impersonates a Chinese
@@ -307,7 +337,7 @@ Regards,
 
 ---
 中文摘要：{domain} 涉嫌仿冒中国国家机关，以「养老补贴」名义骗取老年人身份证号、银行卡号
-与短信验证码。附件为页面截图与 HTML 原文，均带 SHA-256。请核查并暂停该域名解析或托管服务。
+与短信验证码。附件为页面截图与 HTML 原文，均带 SHA-256。请核查并暂停该域名解析或托管服务。{credit_line}
 """
     return subject, body
 

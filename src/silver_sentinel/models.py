@@ -488,3 +488,70 @@ class KeywordHit(Base):
     confirmed: Mapped[int] = mapped_column(Integer, default=0)
     dismissed: Mapped[int] = mapped_column(Integer, default=0)
     last_hit: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
+# ---- 人工审查池状态机 -------------------------------------------------
+# pending    待审：从线索库挑进来，等待人看
+# reviewing  审查中：人已打开，防止多人同时抢同一条
+# approved   已通过：人确认是真恶意，可投入举报池
+# rejected   已排除：人判定为误报/无害，退回线索库并说明原因
+# reported   已举报：已生成举报材料并登记回执
+REVIEW_PENDING = "pending"
+REVIEW_REVIEWING = "reviewing"
+REVIEW_APPROVED = "approved"
+REVIEW_REJECTED = "rejected"
+REVIEW_REPORTED = "reported"
+REVIEW_STATES = (REVIEW_PENDING, REVIEW_REVIEWING, REVIEW_APPROVED, REVIEW_REJECTED, REVIEW_REPORTED)
+REVIEW_STATE_LABELS = {
+    REVIEW_PENDING: "待审",
+    REVIEW_REVIEWING: "审查中",
+    REVIEW_APPROVED: "已通过·待举报",
+    REVIEW_REJECTED: "已排除",
+    REVIEW_REPORTED: "已举报",
+}
+
+
+class ReviewItem(Base):
+    """人工审查池的一条工单。
+
+    为什么不直接改 Asset：审查是「工作流」，需要状态机、归类、备注、去重证据指纹、
+    举报回执这一整套字段；把这些塞进资产主表会让每条候选都背一大包空字段，
+    也混淆了「机器发现」与「人已确认」两个不同阶段。审查通过后，仍会回填
+    Asset.tier=confirmed 与 reviewed_by/at，供线索库与统计使用。
+
+    asset_id 唯一：一条资产同时只可能有一个审查工单，重复入队是幂等的。
+    """
+
+    __tablename__ = "review_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    asset_id: Mapped[int] = mapped_column(
+        ForeignKey("assets.id", ondelete="CASCADE"), index=True, unique=True
+    )
+    state: Mapped[str] = mapped_column(String(16), default=REVIEW_PENDING, index=True)
+
+    # 人工归类：HARM_TYPES 的 key（impersonation/phishing/...）。
+    # 留空表示「沿用机器自动分类」，人改过就落这里，生成举报材料时优先用。
+    harm: Mapped[str] = mapped_column(String(24), default="")
+    harm_label: Mapped[str] = mapped_column(String(120), default="")
+    # 审查结论说明：为什么判真、为什么排除，必须写清楚可复核。
+    note: Mapped[str] = mapped_column(Text, default="")
+    reviewer: Mapped[str] = mapped_column(String(80), default="")
+
+    # 入队时快照的证据指纹：机器分/判定/证据数/最近发现时间拼成的短串。
+    # 审查时若指纹变了，界面提示「证据已更新，请重新看一眼」，避免照着旧证据下结论。
+    fingerprint: Mapped[str] = mapped_column(String(64), default="")
+
+    # 关联已生成的举报材料 code（ReportBundle.code）
+    bundle_code: Mapped[str] = mapped_column(String(32), default="")
+    receipt: Mapped[str] = mapped_column(String(200), default="")
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reported_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    asset: Mapped[Asset] = relationship()
+
+    __table_args__ = (
+        Index("ix_review_state_created", "state", "created_at"),
+    )

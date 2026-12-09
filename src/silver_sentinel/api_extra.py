@@ -883,6 +883,33 @@ def evidence_download(evidence_id: int):
     )
 
 
+@router.get("/api/assets/{asset_id}/page-text")
+def asset_page_text(asset_id: int) -> dict[str, Any]:
+    """返回该资产最近一份页面正文证据，供人工审查时直接阅读。
+
+    审查工作台的核心诉求是「人看到页面原文再判定」，而证据清单 API 只给元数据。
+    这里复用 evidence.read_bytes 的统一入口（兼容 vault 加密存储），只回文本，
+    不回 HTML/截图等二进制。
+    """
+    from .evidence import read_bytes
+    from .models import Evidence
+
+    with session_scope() as session:
+        row = session.scalar(
+            select(Evidence)
+            .where(Evidence.asset_id == asset_id, Evidence.kind == "page_text", Evidence.deleted_at.is_(None))
+            .order_by(Evidence.id.desc())
+        )
+        if row is None:
+            return {"text": "", "captured_at": None}
+        try:
+            raw = read_bytes(row)
+            text = raw.decode("utf-8", errors="replace")
+        except Exception:
+            text = ""
+        return {"text": text[:200_000], "captured_at": row.captured_at.isoformat() if row.captured_at else None}
+
+
 @router.get("/api/evidence/{evidence_id}/preview")
 def evidence_preview(evidence_id: int):
     """内联预览：图片直接显示，文本按纯文本返回。
@@ -1175,3 +1202,149 @@ def watch_sync(payload: WatchSyncIn = WatchSyncIn()) -> dict[str, Any]:
     added = sum(1 for aid in ids if ensure_watch(aid))
     removed = prune_watch()
     return {"considered": len(ids), "added": added, "removed": removed}
+
+
+# ---------------------------------------------------------------- 人工审查池
+#
+# 从「机器发现的候选」到「人确认可举报」的工作流。服务端只做判定与材料准备，
+# 真正的举报提交仍在人自己的浏览器里完成（见 report 模块的说明）。
+
+class EnqueueIn(BaseModel):
+    asset_ids: list[int] = Field(default_factory=list)
+    reviewer: str = ""
+
+
+class DecideIn(BaseModel):
+    approve: bool
+    harm: str = ""
+    note: str = ""
+    reviewer: str = ""
+
+
+class BundleIn(BaseModel):
+    channel: str = ""
+    reporter: str = ""
+    api_base: str = ""
+
+
+class ReceiveIn(BaseModel):
+    receipt: str = ""
+    note: str = ""
+
+
+@router.get("/api/review/stats")
+def review_stats() -> dict[str, Any]:
+    from .report import review as rv
+
+    with session_scope() as session:
+        return rv.stats(session)
+
+
+@router.get("/api/review/harm-types")
+def review_harm_types() -> dict[str, Any]:
+    """人工归类下拉选项，供审查界面使用。"""
+    from .report.channels import HARM_TYPES
+
+    return {"items": [{"key": k, "label": v} for k, v in HARM_TYPES.items()]}
+
+
+@router.get("/api/review/items")
+def review_items(
+    state: str = "",
+    limit: int = Query(default=40, le=200),
+    offset: int = 0,
+) -> dict[str, Any]:
+    from .report import review as rv
+
+    with session_scope() as session:
+        return rv.list_items(session, state=state, limit=limit, offset=offset)
+
+
+@router.post("/api/review/enqueue")
+def review_enqueue(payload: EnqueueIn) -> dict[str, Any]:
+    from .report import review as rv
+
+    with session_scope() as session:
+        return rv.batch_enqueue(session, payload.asset_ids, reviewer=payload.reviewer)
+
+
+@router.post("/api/review/{item_id}/claim")
+def review_claim(item_id: int, reviewer: str = "") -> dict[str, Any]:
+    from .report import review as rv
+
+    with session_scope() as session:
+        try:
+            return rv.claim(session, item_id, reviewer=reviewer)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/api/review/{item_id}/decide")
+def review_decide(item_id: int, payload: DecideIn) -> dict[str, Any]:
+    from .report import review as rv
+
+    with session_scope() as session:
+        try:
+            return rv.decide(
+                session, item_id,
+                approve=payload.approve,
+                harm=payload.harm,
+                note=payload.note,
+                reviewer=payload.reviewer,
+            )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/api/review/{item_id}/reset")
+def review_reset(item_id: int) -> dict[str, Any]:
+    from .report import review as rv
+
+    with session_scope() as session:
+        try:
+            return rv.reset(session, item_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/api/review/{item_id}/bundle")
+def review_bundle(item_id: int, payload: BundleIn, request: Request) -> dict[str, Any]:
+    from .report import review as rv
+
+    api_base = payload.api_base or str(request.base_url).rstrip("/")
+    with session_scope() as session:
+        try:
+            return rv.build_bundle(
+                session, item_id,
+                channel=payload.channel,
+                reporter=payload.reporter,
+                api_base=api_base,
+            )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/api/review/{item_id}/received")
+def review_received(item_id: int, payload: ReceiveIn) -> dict[str, Any]:
+    from .report import review as rv
+
+    with session_scope() as session:
+        try:
+            return rv.mark_reported(session, item_id, receipt=payload.receipt, note=payload.note)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@router.delete("/api/review/{item_id}")
+def review_remove(item_id: int) -> dict[str, Any]:
+    from .report import review as rv
+
+    with session_scope() as session:
+        try:
+            return rv.remove(session, item_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc

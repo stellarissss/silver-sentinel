@@ -267,6 +267,10 @@ class Settings:
     report_api_base: str = ""
     # 证据包里最多带几张截图（12377 附件有总量限制）
     report_max_shots: int = 6
+    # 举报文案末尾附带的开源仓库地址：一句「材料由 XX 开源项目整理」提升可核查性。
+    # 留空则不附加。默认指向本项目公开仓库。
+    report_repo_url: str = "https://github.com/stellarissss/silver-sentinel"
+    report_repo_name: str = "银发哨兵（Silver Sentinel）"
 
     # ---------------------------------------------------------------- 控制台
     # 访问口令。留空且只监听回环地址时不鉴权；对外监听时自动生成并落盘。
