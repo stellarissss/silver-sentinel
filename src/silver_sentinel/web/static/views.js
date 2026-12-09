@@ -873,6 +873,34 @@ function fillSettings(d) {
   set("#set-swap-limit", cap.swap_limit_mb ?? 256);
   set("#set-min-free", cap.min_free_mem_mb ?? 120);
 
+  // ---- 自动举报分发 ----
+  const dc = d.disclose || {};
+  const dAbuse = $("#set-disclose-abuse");
+  if (dAbuse) {
+    dAbuse.value = "";
+    dAbuse.placeholder = dc.abuse_has_key
+      ? `当前 ${dc.abuse_key_masked}，留空表示不修改`
+      : "abuse.ch Auth-Key（留空表示不修改）";
+  }
+  const dSpam = $("#set-disclose-spam");
+  if (dSpam) {
+    dSpam.value = "";
+    dSpam.placeholder = dc.spam_has_key
+      ? `当前 ${dc.spam_key_masked}，留空表示不修改`
+      : "Spamhaus API Key（留空表示不修改）";
+  }
+  document.querySelectorAll('input[name="disclose-mode"]').forEach(r => {
+    r.checked = r.value === (dc.dry_run === false ? "live" : "dry");
+  });
+  set("#set-disclose-malware", dc.malware || "");
+  set("#set-disclose-repo", dc.repo_url || "");
+  const dcState = $("#disclose-state");
+  if (dcState) {
+    const modeLabel = { live: "正式提交", "dry-run": "试运行", off: "未开启" }[dc.mode] || dc.mode;
+    dcState.textContent = `模式：${modeLabel}${dc.ready ? " · 已就绪" : ""}`;
+    dcState.className = "hint " + (dc.ready ? "ok" : "");
+  }
+
   // 保存后统一回填，避免前端自己猜服务端把值规范化成了什么
   const refill = (data) => { SETTINGS.data = data; fillSettings(data); };
   window.ssRefillSettings = refill;
@@ -1358,6 +1386,82 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
   }
+
+  /* ---- 设置：自动举报分发 ---- */
+  const dcSave = $("#btn-disclose-save");
+  if (dcSave) {
+    dcSave.addEventListener("click", async () => {
+      dcSave.disabled = true;
+      try {
+        const mode = (document.querySelector('input[name="disclose-mode"]:checked') || {}).value || "dry";
+        const data = await api("/api/settings/disclose", {
+          method: "POST",
+          body: JSON.stringify({
+            abusech_key: ($("#set-disclose-abuse") || {}).value || "",
+            spamhaus_key: ($("#set-disclose-spam") || {}).value || "",
+            enabled: true,
+            dry_run: mode !== "live",
+            malware: ($("#set-disclose-malware") || {}).value || "",
+            repo_url: ($("#set-disclose-repo") || {}).value || "",
+          }),
+        });
+        if (window.ssRefillSettings) window.ssRefillSettings(data);
+        const modeText = mode === "live" ? "正式提交" : "试运行";
+        toast(`分发设置已保存（${modeText}），实时生效`);
+      } catch (e) {
+        toast(`保存失败：${e.message}`);
+      } finally {
+        dcSave.disabled = false;
+      }
+    });
+  }
+
+  const bindDiscloseTest = (btnSel, keySel, field, resultKey) => {
+    const btn = $(btnSel);
+    if (!btn) return;
+    btn.addEventListener("click", async () => {
+      const out = $("#disclose-test-result");
+      btn.disabled = true;
+      if (out) { out.textContent = "正在测试连通性…"; out.className = "note-line"; }
+      try {
+        const key = (($(keySel) || {}).value || "");
+        const data = await api("/api/settings/disclose/test", {
+          method: "POST",
+          body: JSON.stringify({ [field]: key }),
+        });
+        const r = data[resultKey] || {};
+        if (out) {
+          out.textContent = (r.ok ? "✓ " : "✗ ") + (r.detail || "无响应");
+          out.className = "note-line " + (r.ok ? "ok" : "warn");
+        }
+      } catch (e) {
+        if (out) { out.textContent = `测试失败：${e.message}`; out.className = "note-line warn"; }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  };
+  bindDiscloseTest("#btn-disclose-test-abuse", "#set-disclose-abuse", "abusech_key", "abusech");
+  bindDiscloseTest("#btn-disclose-test-spam", "#set-disclose-spam", "spamhaus_key", "spamhaus");
+
+  const bindDiscloseClear = (btnSel, clearField) => {
+    const btn = $(btnSel);
+    if (!btn) return;
+    btn.addEventListener("click", async () => {
+      try {
+        const data = await api("/api/settings/disclose", {
+          method: "POST",
+          body: JSON.stringify({ [clearField]: true }),
+        });
+        if (window.ssRefillSettings) window.ssRefillSettings(data);
+        toast("凭据已清空（恢复从服务器配置文件读取）");
+      } catch (e) {
+        toast(`清空失败：${e.message}`);
+      }
+    });
+  };
+  bindDiscloseClear("#btn-disclose-clear-abuse", "clear_abusech");
+  bindDiscloseClear("#btn-disclose-clear-spam", "clear_spamhaus");
 
   connectStream();
 });

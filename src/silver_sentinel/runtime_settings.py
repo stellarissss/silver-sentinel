@@ -53,7 +53,22 @@ CAPTURE_BROWSER_DISPOSE = "capture.browser_dispose"  # 1=每条取证后立即�
 CAPTURE_HEAP_TRIM = "capture.heap_trim"              # 1=每轮取证后 malloc_trim 把空闲堆还给 OS
 EVIDENCE_RETAIN_DAYS = "evidence.retain_days"        # 失效资产的证据保留天数，0=关闭自动清理
 
+# 自动分发凭据（P0）：abuse.ch Auth-Key + Spamhaus API Key。
+# 与 LLM key 同策略——只落本地 SQLite，接口只回掩码，绝不进仓库/日志/证据包。
+DISCLOSE_ABUSECH_KEY = "disclose.abusech_key"
+DISCLOSE_SPAMHAUS_KEY = "disclose.spamhaus_key"
+DISCLOSE_ENABLED = "disclose.enabled"          # 1 开 / 0 关
+DISCLOSE_DRY_RUN = "disclose.dry_run"          # 1 只备料不提交 / 0 真提交
+DISCLOSE_MALWARE = "disclose.malware"          # ThreatFox 家族标签，留空自动跳过
+DISCLOSE_REPO_URL = "disclose.repo_url"        # 举报文案署名仓库地址
+
 DEFAULTS: dict[str, str] = {
+    DISCLOSE_ABUSECH_KEY: "",
+    DISCLOSE_SPAMHAUS_KEY: "",
+    DISCLOSE_ENABLED: "0",
+    DISCLOSE_DRY_RUN: "1",
+    DISCLOSE_MALWARE: "",
+    DISCLOSE_REPO_URL: "https://github.com/stellarissss/silver-sentinel",
     LLM_BASE_URL: "",
     LLM_API_KEY: "",
     LLM_MODEL: "deepseek-v4-flash",
@@ -215,6 +230,57 @@ def egress_config() -> dict[str, Any]:
     }
 
 
+def disclose_config() -> dict[str, Any]:
+    """自动分发的实际生效配置：数据库优先，回落环境变量。
+
+    引擎读凭据必须走这里，不能直接读 settings——否则前端填的 key 不生效。
+    数据库键为空时回落到 settings（服务器 .env 的 ABUSECH_AUTH_KEY 等），
+    保证「从文件填入」和「从前端填入」两条路都通。
+    """
+    from .config import settings
+
+    # 只有前端/API 显式写过的键才覆盖环境变量；否则一律回落 settings（.env）。
+    # 这与 egress_config 的 configured 语义一致，避免 DEFAULTS 把 .env 的显式配置顶掉。
+    abuse = (get(DISCLOSE_ABUSECH_KEY) if is_set(DISCLOSE_ABUSECH_KEY) else settings.abusech_auth_key or "").strip()
+    spam = (get(DISCLOSE_SPAMHAUS_KEY) if is_set(DISCLOSE_SPAMHAUS_KEY) else settings.spamhaus_api_key or "").strip()
+    enabled = get_bool(DISCLOSE_ENABLED, settings.disclose_enabled) if is_set(DISCLOSE_ENABLED) else settings.disclose_enabled
+    dry = get_bool(DISCLOSE_DRY_RUN, settings.disclose_dry_run) if is_set(DISCLOSE_DRY_RUN) else settings.disclose_dry_run
+    malware = (get(DISCLOSE_MALWARE) if is_set(DISCLOSE_MALWARE) else settings.threatfox_malware or "").strip()
+    repo = (get(DISCLOSE_REPO_URL) if is_set(DISCLOSE_REPO_URL) else settings.report_repo_url or "").strip()
+    abuse_ready = bool(abuse)
+    spam_ready = bool(spam)
+    live_ready = enabled and not dry and (abuse_ready or spam_ready)
+    return {
+        "abusech_key": abuse,
+        "spamhaus_key": spam,
+        "enabled": enabled,
+        "dry_run": dry,
+        "malware": malware,
+        "repo_url": repo,
+        "abuse_ready": abuse_ready,
+        "spam_ready": spam_ready,
+        "ready": live_ready,
+        "mode": "live" if live_ready else ("dry-run" if (dry or not (abuse_ready or spam_ready)) else "off"),
+    }
+
+
+def disclose_public() -> dict[str, Any]:
+    """给前端的自动分发视图：密钥掩码。"""
+    cfg = disclose_config()
+    return {
+        "enabled": cfg["enabled"],
+        "dry_run": cfg["dry_run"],
+        "mode": cfg["mode"],
+        "ready": cfg["ready"],
+        "abuse_has_key": cfg["abuse_ready"],
+        "abuse_key_masked": mask(cfg["abusech_key"]),
+        "spam_has_key": cfg["spam_ready"],
+        "spam_key_masked": mask(cfg["spamhaus_key"]),
+        "malware": cfg["malware"],
+        "repo_url": cfg["repo_url"],
+    }
+
+
 def llm_public() -> dict[str, Any]:
     """给前端看的版本：密钥掩码，代理掩码。"""
     cfg = llm_config()
@@ -264,4 +330,5 @@ def llm_public() -> dict[str, Any]:
             "heap_trim": get_bool(CAPTURE_HEAP_TRIM, True),
             "evidence_retain_days": get_int(EVIDENCE_RETAIN_DAYS, 30),
         },
+        "disclose": disclose_public(),
     }

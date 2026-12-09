@@ -163,7 +163,7 @@ def _threatfox_malware(asset: Asset) -> str:
         v = meta.get(key)
         if isinstance(v, str) and v.strip():
             return v.strip()
-    return (settings.threatfox_malware or "").strip()
+    return _dc()["malware"]
 
 
 def _threatfox_text(asset: Asset, quote: str, hashes: list[str]) -> str:
@@ -254,12 +254,12 @@ def prepare_threatfox(session: Session, item: ReviewItem) -> Prepared:
     }
     credit = _repo_credit(en=True)
     if credit:
-        payload["reference"] = settings.report_repo_url
+        payload["reference"] = _repo_url()
     return Prepared(
         channel=CHANNEL_THREATFOX,
         payload=payload,
         endpoint=settings.threatfox_api,
-        headers={"Auth-Key": settings.abusech_auth_key},
+        headers={"Auth-Key": _dc()["abusech_key"]},
     )
 
 
@@ -291,19 +291,47 @@ def prepare_malwarebazaar(session: Session, item: ReviewItem) -> Prepared:
     if url:
         meta["references"] = {"links": [url]}
     credit = _repo_credit(en=True)
-    if credit and settings.report_repo_url:
-        meta.setdefault("references", {}).setdefault("links", []).append(settings.report_repo_url)
+    repo = _dc()["repo_url"]
+    if credit and repo:
+        meta.setdefault("references", {}).setdefault("links", []).append(repo)
     # files 走 multipart；payload 里只放可 JSON 序列化的元数据快照
     return Prepared(
         channel=CHANNEL_MALWARE_BAZAAR,
         payload=meta,
         files={"file": data, "json_data": json.dumps(meta, ensure_ascii=False).encode("utf-8")},
         endpoint=settings.malwarebazaar_api,
-        headers={"Auth-Key": settings.abusech_auth_key},
+        headers={"Auth-Key": _dc()["abusech_key"]},
     )
 
 
+# 人工审查归类 → Spamhaus threat_type（代码取自官方 lookup/threats-types 实测）
+# domain 与 url 两类可用代码略有差异，这里取交集里合法者；缺省 phish。
+_SPAMHAUS_THREAT = {
+    "impersonation": "phish",   # 仿冒官方机构 → 钓鱼
+    "phishing": "phish",
+    "fraud": "scam",            # 诈骗引流 → 诈骗
+    "app": "scam",              # 涉诈应用（Spamhaus 不收 APK，仅按 URL/domain 归类）
+    "account": "phish",
+    "gambling": "scam",
+    "adware": "adware",
+}
+_SPAMHAUS_THREAT_DOMAIN_ONLY = {"adware"}  # 这些代码仅 domain 类型支持
+
+
+def _spamhaus_threat(item: ReviewItem, *, kind: str) -> str:
+    harm = (item.harm or "").strip()
+    code = _SPAMHAUS_THREAT.get(harm, "phish")
+    if kind == "url" and code in _SPAMHAUS_THREAT_DOMAIN_ONLY:
+        return "phish"
+    return code
+
+
 def prepare_spamhaus(session: Session, item: ReviewItem) -> Prepared:
+    """Spamhaus TIC 提交：官方格式 {threat_type, reason, source:{object}}。
+
+    endpoint 按资产类型分流到 /submissions/add/url 或 /domain；
+    threat_type 由人工归类映射（缺省 phish），绝不盲填。
+    """
     asset = item.asset
     url = _assoc_url(asset)
     domain = _domain(asset)
@@ -311,21 +339,90 @@ def prepare_spamhaus(session: Session, item: ReviewItem) -> Prepared:
         return Prepared(
             channel=CHANNEL_SPAMHAUS, payload={}, skip_reason="资产既无 URL 也无域名，无法提交。"
         )
+    kind = "url" if url else "domain"
+    obj = url or domain
     quote = _page_quote(session, asset.id)
     hashes = _evidence_hashes(session, asset.id)
     payload = {
-        "ioc": url or domain,
-        "type": "url" if url else "domain",
-        "category": "phishing",
-        "comment": _spamhaus_text(asset, quote, hashes),
-        "source": settings.report_repo_url,
+        "threat_type": _spamhaus_threat(item, kind=kind),
+        "reason": _spamhaus_text(asset, quote, hashes)[:3999],
+        "source": {"object": obj},
     }
+    base = settings.spamhaus_api.rstrip("/")
     return Prepared(
         channel=CHANNEL_SPAMHAUS,
         payload=payload,
-        endpoint=settings.spamhaus_api,
-        headers={"Authorization": f"Bearer {settings.spamhaus_api_key}"},
+        endpoint=f"{base}/submissions/add/{kind}",
+        headers={"Authorization": f"Bearer {_dc()['spamhaus_key']}", "Content-Type": "application/json"},
     )
+
+
+# ---------------------------------------------------------------- 运行时配置适配
+
+def _dc() -> dict[str, Any]:
+    """自动分发生效配置：前端填入的运行时配置优先，回落服务器 .env。
+
+    集中在这里读取，保证前端「设置」页填的凭据与开关真正驱动引擎，
+    同时保留从服务器配置文件（.env）填入的回落路径。
+    """
+    from .. import runtime_settings
+
+    return runtime_settings.disclose_config()
+
+
+def _repo_url() -> str:
+    return _dc()["repo_url"] or settings.report_repo_url
+
+
+# ---------------------------------------------------------------- 凭据连通性自测（只读无害）
+
+def probe_abusech(key: str) -> dict[str, Any]:
+    """用 ThreatFox 只读 types 端点验证 Auth-Key，不提交任何情报。"""
+    import requests
+
+    key = (key or "").strip()
+    if not key:
+        return {"ok": False, "detail": "未填写 Auth-Key"}
+    try:
+        resp = requests.post(
+            settings.threatfox_api,
+            headers={"Auth-Key": key, "Content-Type": "application/json"},
+            data='{"query": "types"}',
+            timeout=20,
+        )
+        try:
+            d = resp.json()
+        except ValueError:
+            return {"ok": False, "detail": f"HTTP {resp.status_code} 非 JSON 响应"}
+        status = d.get("query_status", "")
+        if status == "ok":
+            return {"ok": True, "detail": f"Auth-Key 有效（可读 {len(d.get('data') or [])} 类 IOC 类型）"}
+        return {"ok": False, "detail": f"认证未通过：{status or _clip(resp.text, 80)}"}
+    except Exception as exc:
+        return {"ok": False, "detail": f"请求失败：{type(exc).__name__}"}
+
+
+def probe_spamhaus(key: str) -> dict[str, Any]:
+    """用 Spamhaus 只读 threats-types 端点验证 token，不提交任何情报。"""
+    import requests
+
+    key = (key or "").strip()
+    if not key:
+        return {"ok": False, "detail": "未填写 API Key"}
+    url = settings.spamhaus_api.rstrip("/") + "/lookup/threats-types"
+    try:
+        resp = requests.get(url, headers={"Authorization": f"Bearer {key}"}, timeout=20)
+        if resp.status_code == 401:
+            return {"ok": False, "detail": "API Key 无效（401 user is not authorized）"}
+        try:
+            d = resp.json()
+        except ValueError:
+            return {"ok": False, "detail": f"HTTP {resp.status_code} 非 JSON 响应"}
+        if isinstance(d, list):
+            return {"ok": True, "detail": f"API Key 有效（可读 {len(d)} 类威胁类型）"}
+        return {"ok": False, "detail": f"认证未通过：{_clip(str(d), 80)}"}
+    except Exception as exc:
+        return {"ok": False, "detail": f"请求失败：{type(exc).__name__}"}
 
 
 _PREPARERS = {
@@ -336,10 +433,11 @@ _PREPARERS = {
 
 # 每个渠道需要的凭据是否齐备
 def _credential_ready(channel: str) -> bool:
+    cfg = _dc()
     if channel in (CHANNEL_THREATFOX, CHANNEL_MALWARE_BAZAAR):
-        return settings.abusech_ready
+        return cfg["abuse_ready"]
     if channel == CHANNEL_SPAMHAUS:
-        return settings.spamhaus_ready
+        return cfg["spam_ready"]
     return False
 
 
@@ -416,7 +514,7 @@ def process_record(session: Session, rec: DisclosureRecord) -> dict[str, Any]:
         return {"channel": rec.channel, "state": rec.state, "note": "已提交过，幂等跳过"}
 
     prepared = _PREPARERS[rec.channel](session, item)
-    rec.dry_run = bool(settings.disclose_dry_run or not _credential_ready(rec.channel))
+    rec.dry_run = bool(_dc()["dry_run"] or not _credential_ready(rec.channel))
     rec.payload = json.dumps(prepared.payload, ensure_ascii=False)[:8000]
     rec.attempts = int(rec.attempts or 0) + 1
 
@@ -503,9 +601,10 @@ def status_snapshot(session: Session) -> dict[str, Any]:
         by_channel.setdefault(channel, {})[state] = by_channel.setdefault(channel, {}).get(state, 0) + 1
         if dry:
             dry_count += 1
+    cfg = _dc()
     return {
-        "enabled": settings.disclose_enabled,
-        "mode": "dry-run" if (settings.disclose_dry_run or not settings.disclose_ready) else "live",
+        "enabled": cfg["enabled"],
+        "mode": cfg["mode"],
         "channels": list(DISCLOSE_CHANNELS),
         "by_channel": by_channel,
         "dry_run_records": dry_count,

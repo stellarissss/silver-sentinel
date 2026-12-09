@@ -128,7 +128,10 @@ def test_full_config_three_channels_dry_run(asset, monkeypatch):
         recs = s.query(DisclosureRecord).filter_by(review_item_id=iid).all()
         payloads = {r.channel: json.loads(r.payload) for r in recs if r.payload}
         assert payloads[CHANNEL_THREATFOX]["malware"] == "apk.fakefamily"
-        assert "comment" in payloads[CHANNEL_SPAMHAUS]
+        # Spamhaus 官方格式：threat_type + reason + source.object
+        assert payloads[CHANNEL_SPAMHAUS]["threat_type"] == "phish"
+        assert "reason" in payloads[CHANNEL_SPAMHAUS]
+        assert "object" in payloads[CHANNEL_SPAMHAUS]["source"]
         assert "context" in payloads[CHANNEL_MALWARE_BAZAAR]
 
 
@@ -143,12 +146,13 @@ def test_channel_payloads_are_independent(approved_item, monkeypatch):
     # 结构独立
     assert tf.payload["query"] == "submit_ioc"
     assert "iocs" in tf.payload and "malware" in tf.payload
-    assert sp.payload["type"] in ("url", "domain")
-    assert "category" in sp.payload
+    assert sp.payload["threat_type"] == "phish"
+    assert "reason" in sp.payload and "object" in sp.payload["source"]
+    assert sp.endpoint.endswith(("/submissions/add/url", "/submissions/add/domain"))
     assert mb.channel == CHANNEL_MALWARE_BAZAAR and mb.skip_reason  # 无 APK → 跳过
-    # 文案独立：三渠道 comment 互不相同
+    # 文案独立：ThreatFox 的 comment 与 Spamhaus 的 reason 互不相同
     if not tf.skip_reason:
-        assert tf.payload["comment"] != sp.payload["comment"]
+        assert tf.payload["comment"] != sp.payload["reason"]
 
 
 def test_repo_credit_in_each_text(approved_item, monkeypatch):
@@ -211,3 +215,44 @@ def test_status_snapshot(approved_item, monkeypatch):
     assert snap["mode"] == "dry-run"
     assert set(snap["channels"]) == set(disclose.DISCLOSE_CHANNELS)
     assert snap["total"] == 3
+
+
+def test_spamhaus_threat_type_maps_harm(approved_item, monkeypatch):
+    """人工归类映射到合法 threat_type；诈骗→scam，默认→phish。"""
+    _cfg(monkeypatch, spam="fake-key", dry=True)
+    with session_scope() as s:
+        item = s.get(ReviewItem, approved_item)
+        item.harm = "fraud"
+        assert disclose.prepare_spamhaus(s, item).payload["threat_type"] == "scam"
+        item.harm = "impersonation"
+        assert disclose.prepare_spamhaus(s, item).payload["threat_type"] == "phish"
+        item.harm = ""
+        assert disclose.prepare_spamhaus(s, item).payload["threat_type"] == "phish"
+
+
+def test_runtime_settings_disclose_public_masks(monkeypatch):
+    """运行时配置接口：密钥只回掩码，绝不回传原文。"""
+    from silver_sentinel import runtime_settings as rs
+
+    # 纯函数级验证掩码；不写数据库，避免污染其他用例的运行时配置回落链
+    fake_abuse = "abcd1234efgh5678ijkl"
+    fake_spam = "Wm5hVEZ0YVJ1WExsV2lTekl4RjhN"
+    assert rs.mask(fake_abuse) != fake_abuse
+    assert "…" in rs.mask(fake_abuse)
+    fake_cfg = {
+        "abusech_key": fake_abuse, "spamhaus_key": fake_spam,
+        "enabled": True, "dry_run": False, "malware": "", "repo_url": "",
+        "abuse_ready": True, "spam_ready": True, "ready": True, "mode": "live",
+    }
+    monkeypatch.setattr(rs, "disclose_config", lambda: fake_cfg)
+    pub = rs.disclose_public()
+    assert pub["abuse_has_key"] and pub["spam_has_key"]
+    assert pub["abuse_key_masked"] != fake_abuse
+    assert pub["mode"] == "live" and pub["ready"]
+
+
+def test_probe_functions_no_key(monkeypatch):
+    """空 key 时探测函数不得发网络请求，直接返回失败。"""
+    p1 = disclose.probe_abusech("")
+    p2 = disclose.probe_spamhaus("")
+    assert p1["ok"] is False and p2["ok"] is False

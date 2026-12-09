@@ -514,6 +514,44 @@
           <button class="btn primary" id="btn-intensity-save">保存强度</button>
         </div>
       </div>
+
+      <div class="panel" id="disclose-panel">
+        <div class="panel-head">
+          <h2>自动举报分发</h2>
+          <span class="hint" id="disclose-state">—</span>
+        </div>
+        <p class="note-line">
+          审查池判定「通过」的资产，会自动分发到威胁情报渠道形成间接拦截。
+          <strong>只提交人工确认的资产</strong>，机器评分再高也不会自动上报；凭据只存本机、绝不进代码仓库。
+        </p>
+        <div class="form-grid">
+          <label>abuse.ch Auth-Key <span class="inline">(ThreatFox + MalwareBazaar)</span></label>
+          <div class="row">
+            <input id="set-disclose-abuse" type="password" placeholder="留空表示不修改" autocomplete="new-password">
+            <button class="btn ghost sm" id="btn-disclose-test-abuse">测试</button>
+          </div>
+          <label>Spamhaus API Key <span class="inline">(Threat Intel Community)</span></label>
+          <div class="row">
+            <input id="set-disclose-spam" type="password" placeholder="留空表示不修改" autocomplete="new-password">
+            <button class="btn ghost sm" id="btn-disclose-test-spam">测试</button>
+          </div>
+          <label>投放模式</label>
+          <div class="radio-row">
+            <label class="check"><input type="radio" name="disclose-mode" value="dry"> 试运行（只备料不提交，安全）</label>
+            <label class="check"><input type="radio" name="disclose-mode" value="live"> 正式（真实提交到渠道）</label>
+          </div>
+          <label>ThreatFox 家族标签 <span class="inline">(Malpedia 名，如 apk.fakeapp；留空则自动跳过该渠道)</span></label>
+          <input id="set-disclose-malware" type="text" placeholder="留空=跳过 ThreatFox，不瞎填避免封号">
+          <label>署名仓库 <span class="inline">(举报文案末尾附方法可复核地址)</span></label>
+          <input id="set-disclose-repo" type="text" placeholder="https://github.com/...">
+        </div>
+        <div class="note-line" id="disclose-test-result"></div>
+        <div class="row actions">
+          <button class="btn primary" id="btn-disclose-save">保存分发设置</button>
+          <button class="btn ghost sm" id="btn-disclose-clear-abuse">清空 abuse.ch Key</button>
+          <button class="btn ghost sm" id="btn-disclose-clear-spam">清空 Spamhaus Key</button>
+        </div>
+      </div>
     </section>
   </main>
 

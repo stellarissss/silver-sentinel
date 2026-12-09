@@ -1027,6 +1027,22 @@ class CaptureIn(BaseModel):
     evidence_retain_days: int | None = None
 
 
+class DiscloseIn(BaseModel):
+    abusech_key: str = ""       # 留空表示不修改（掩码不回写）
+    spamhaus_key: str = ""      # 留空表示不修改
+    enabled: bool | None = None
+    dry_run: bool | None = None
+    malware: str | None = None
+    repo_url: str | None = None
+    clear_abusech: bool = False  # 显式清空
+    clear_spamhaus: bool = False
+
+
+class DiscloseTestIn(BaseModel):
+    abusech_key: str = ""       # 留空用当前保存的 key
+    spamhaus_key: str = ""
+
+
 @router.get("/api/settings")
 def settings_read() -> dict[str, Any]:
     from . import runtime_settings
@@ -1112,6 +1128,52 @@ def settings_llm_test(payload: LLMIn) -> dict[str, Any]:
     return llm_analyzer.test_connection(
         base_url=payload.base_url.strip(), api_key=payload.api_key.strip(), model=payload.model.strip()
     )
+
+
+@router.post("/api/settings/disclose")
+def settings_disclose(payload: DiscloseIn) -> dict[str, Any]:
+    """保存自动分发凭据与开关：只落本地 SQLite，接口回掩码，不进仓库。"""
+    from . import runtime_settings as rs
+
+    values: dict[str, str] = {}
+    # 留空=不改；clear_*=显式清空；否则写入新值。绝不把掩码回写。
+    if payload.clear_abusech:
+        values[rs.DISCLOSE_ABUSECH_KEY] = ""
+    elif payload.abusech_key.strip():
+        values[rs.DISCLOSE_ABUSECH_KEY] = payload.abusech_key.strip()
+    if payload.clear_spamhaus:
+        values[rs.DISCLOSE_SPAMHAUS_KEY] = ""
+    elif payload.spamhaus_key.strip():
+        values[rs.DISCLOSE_SPAMHAUS_KEY] = payload.spamhaus_key.strip()
+    if payload.enabled is not None:
+        values[rs.DISCLOSE_ENABLED] = "1" if payload.enabled else "0"
+    if payload.dry_run is not None:
+        values[rs.DISCLOSE_DRY_RUN] = "1" if payload.dry_run else "0"
+    if payload.malware is not None:
+        values[rs.DISCLOSE_MALWARE] = payload.malware.strip()
+    if payload.repo_url is not None:
+        values[rs.DISCLOSE_REPO_URL] = payload.repo_url.strip()
+    if values:
+        rs.set_many(values, by="web")
+    return rs.llm_public()
+
+
+@router.post("/api/settings/disclose/test")
+def settings_disclose_test(payload: DiscloseTestIn) -> dict[str, Any]:
+    """连通性自测：只发一个无害的认证探测请求，不提交任何情报。"""
+    from . import runtime_settings as rs
+
+    cfg = rs.disclose_config()
+    out: dict[str, Any] = {"abusech": None, "spamhaus": None}
+    abuse_key = payload.abusech_key.strip() or cfg["abusech_key"]
+    spam_key = payload.spamhaus_key.strip() or cfg["spamhaus_key"]
+    from .report import disclose as dc
+
+    if abuse_key:
+        out["abusech"] = dc.probe_abusech(abuse_key)
+    if spam_key:
+        out["spamhaus"] = dc.probe_spamhaus(spam_key)
+    return out
 
 
 # ---------------------------------------------------------------- 漏斗与监控

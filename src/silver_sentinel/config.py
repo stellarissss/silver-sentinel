@@ -292,7 +292,7 @@ class Settings:
     # API 端点（可覆盖，便于自测/代理）
     threatfox_api: str = "https://threatfox-api.abuse.ch/api/v1/"
     malwarebazaar_api: str = "https://mb-api.abuse.ch/api/v1/"
-    spamhaus_api: str = "https://submit.spamhaus.org/api/v1"
+    spamhaus_api: str = "https://submit.spamhaus.org/portal/api/v1"
 
     # ---------------------------------------------------------------- 控制台
     # 访问口令。留空且只监听回环地址时不鉴权；对外监听时自动生成并落盘。
@@ -491,8 +491,10 @@ class Settings:
         self.abusech_auth_key = _str("ABUSECH_AUTH_KEY", "")
         self.spamhaus_api_key = _str("SPAMHAUS_API_KEY", "")
         self.threatfox_malware = _str("SILVER_THREATFOX_MALWARE", "")
-        self.threatfox_api = _str("SILVER_THREATFOX_API", self.threatfox_api).rstrip("/")
-        self.malwarebazaar_api = _str("SILVER_MALWAREBAZAAR_API", self.malwarebazaar_api).rstrip("/")
+        # abuse.ch 两个端点必须保留末尾斜杠，否则报 http_post_expected；
+        # Spamhaus 端点则不要尾斜杠（后面拼 /submissions/...）。
+        self.threatfox_api = _str("SILVER_THREATFOX_API", self.threatfox_api).rstrip("/") + "/"
+        self.malwarebazaar_api = _str("SILVER_MALWAREBAZAAR_API", self.malwarebazaar_api).rstrip("/") + "/"
         self.spamhaus_api = _str("SILVER_SPAMHAUS_API", self.spamhaus_api).rstrip("/")
 
         self.monitor_tick_seconds = _int("SILVER_MONITOR_TICK", self.monitor_tick_seconds)
@@ -617,11 +619,18 @@ class Settings:
             # 举报是「服务端备料 + 浏览器代填」，本机随时可生成材料；
             # 能不能一步跳到表单，取决于用户浏览器里装没装扩展。
             "report": "material+fill" if self.report_extension_token else "material+fill-local",
-            "disclose": (
-                "off" if not self.disclose_enabled
-                else ("dry-run" if (self.disclose_dry_run or not self.disclose_ready) else "live")
-            ),
+            "disclose": _disclose_mode(),
         }
+
+
+def _disclose_mode() -> str:
+    """自动分发模式：运行时配置优先，回落环境变量。延迟导入避免循环。"""
+    try:
+        from .runtime_settings import disclose_config
+
+        return disclose_config()["mode"]
+    except Exception:
+        return "off"
 
 
 settings = Settings()

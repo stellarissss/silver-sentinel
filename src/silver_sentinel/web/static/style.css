@@ -1029,6 +1029,9 @@ table.data td strong, .table-wrap > table td strong { color: var(--ink); font-we
   color: var(--ink-2);
 }
 .note-line { font-size: 11px; color: var(--ink-3); margin-top: 8px; }
+.note-line.ok { color: var(--ok, #2e7d32); }
+.note-line.warn { color: var(--warn, #b26a00); }
+#disclose-panel .form-grid input[type="password"] { font-family: var(--mono, monospace); }
 
 .kv { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 7px 14px; margin: 0; font-size: 12px; }
 .kv dt { color: var(--ink-3); font-size: 11px; letter-spacing: .02em; }
