@@ -179,6 +179,55 @@ class CaptureWorker:
             _STOP.wait(max(0.5, pause))
 
 
+# ---------------------------------------------------------------- 自动分发线程
+
+
+class DiscloseWorker:
+    """单线程分发循环：把 approved 工单投到外部情报渠道。
+
+    为什么要独立常驻而不是塞进监控周期：分发是「低频、网络 IO、可失败重试」的活，
+    跟取证抢 Chromium 没关系，但也不该拖住主周期。失败由 DisclosureRecord 的
+    next_retry_at 驱动，线程只需按固定节拍扫描待办即可。
+    """
+
+    def __init__(self) -> None:
+        self.interval = max(30, settings.disclose_interval)
+        self.runs = 0
+        self.processed = 0
+        self.sent = 0
+        self.failed = 0
+        self.last: dict[str, Any] = {}
+
+    def tick(self) -> int:
+        from .report import disclose
+
+        t0 = time.monotonic()
+        with session_scope() as s:
+            result = disclose.run_once(s)
+        n = int(result.get("processed") or 0)
+        self.runs += 1
+        self.processed += n
+        states = result.get("by_state") or {}
+        self.sent += int(states.get("sent", 0))
+        self.failed += int(states.get("failed", 0))
+        self.last = {**result, "elapsed": round(time.monotonic() - t0, 2)}
+        beat("disclose", runs=self.runs, processed=self.processed, sent=self.sent,
+             failed=self.failed, **{f"state_{k}": v for k, v in states.items()})
+        return n
+
+    def run_forever(self) -> None:
+        log.info("自动分发线程已启动，间隔 %ss（mode=%s）", self.interval,
+                 "dry-run" if (settings.disclose_dry_run or not settings.disclose_ready) else "live")
+        while not _STOP.is_set():
+            try:
+                self.tick()
+            except Exception as exc:  # noqa: BLE001 一条失败不能杀掉整条线
+                self.failed += 1
+                beat("disclose", error=f"{type(exc).__name__}: {exc}"[:200])
+                log.warning("自动分发线程异常：%s", exc, exc_info=True)
+            _STOP.wait(self.interval)
+
+
 # ---------------------------------------------------------------- 巡检线程
 
 
@@ -404,6 +453,16 @@ def stats() -> dict[str, Any]:
         "last": (capture.get("ran") if capture else None),
         "error": capture.get("error", ""),
     }
+    disclose = hb.get("disclose") or {}
+    out["disclose"] = {
+        "enabled": settings.disclose_enabled,
+        "runs": disclose.get("runs", 0),
+        "sent": disclose.get("sent", 0),
+        "failed": disclose.get("failed", 0),
+        "last_processed": disclose.get("processed", 0),
+        "age_s": round(time.monotonic() - disclose["at"], 1) if disclose.get("at") else None,
+        "error": disclose.get("error", ""),
+    }
     return out
 
 
@@ -432,6 +491,9 @@ def start_background() -> None:
     if settings.capture_enabled:
         worker = get_capture_worker()
         register("capture", worker.run_forever)
+
+    if settings.disclose_enabled:
+        register("disclose", DiscloseWorker().run_forever)
 
     def _housekeeping_loop() -> None:
         # 启动先跑一次，把上次进程留下的临时文件清掉

@@ -272,6 +272,28 @@ class Settings:
     report_repo_url: str = "https://github.com/stellarissss/silver-sentinel"
     report_repo_name: str = "银发哨兵（Silver Sentinel）"
 
+    # ---------------------------------------------------------------- 自动分发（P0）
+    # 审查通过后自动投递到外部威胁情报渠道，实现「间接拦截」。
+    # 各渠道政策都禁止盲报，因此只消费人工审查池里 approved 的工单。
+    # 关掉它系统仍完整工作——外部 API 随时会挂，挂了不能停摆。
+    disclose_enabled: bool = False       # 默认关；配好凭据再开，避免误报
+    disclose_interval: int = 300         # 分发线程轮询间隔（秒）
+    disclose_batch: int = 20             # 每轮最多处理多少条记录
+    disclose_dry_run: bool = True        # 无凭据时只生成载荷不真正提交
+    disclose_retry_minutes: int = 30     # 失败后重试间隔
+    disclose_max_attempts: int = 3       # 超过后停止自动重试，转人工
+    # abuse.ch Auth-Key（ThreatFox + MalwareBazaar 共用一个，auth.abuse.ch 免费申请）
+    abusech_auth_key: str = ""
+    # Spamhaus Threat Intel Community API key（auth.spamhaus.org 免费注册）
+    spamhaus_api_key: str = ""
+    # ThreatFox 要求 Malpedia 家族标签。留空则自动跳过该渠道（不瞎填，避免封号）。
+    # 可填单一标签，也可从资产 meta.malware_family 逐条提供。
+    threatfox_malware: str = ""
+    # API 端点（可覆盖，便于自测/代理）
+    threatfox_api: str = "https://threatfox-api.abuse.ch/api/v1/"
+    malwarebazaar_api: str = "https://mb-api.abuse.ch/api/v1/"
+    spamhaus_api: str = "https://submit.spamhaus.org/api/v1"
+
     # ---------------------------------------------------------------- 控制台
     # 访问口令。留空且只监听回环地址时不鉴权；对外监听时自动生成并落盘。
     web_password: str = ""
@@ -455,6 +477,23 @@ class Settings:
         self.report_extension_token = _str("SILVER_REPORT_EXTENSION_TOKEN", self.report_extension_token)
         self.report_api_base = _str("SILVER_REPORT_API_BASE", self.report_api_base).rstrip("/")
         self.report_max_shots = _int("SILVER_REPORT_MAX_SHOTS", self.report_max_shots)
+        # 仓库署名可由环境覆盖，便于分叉项目改用自己的仓库地址
+        self.report_repo_url = _str("SILVER_REPORT_REPO_URL", self.report_repo_url)
+        self.report_repo_name = _str("SILVER_REPORT_REPO_NAME", self.report_repo_name)
+
+        # 自动分发配置
+        self.disclose_enabled = _bool("SILVER_DISCLOSE_ENABLED", self.disclose_enabled)
+        self.disclose_interval = max(30, _int("SILVER_DISCLOSE_INTERVAL", self.disclose_interval))
+        self.disclose_batch = max(1, _int("SILVER_DISCLOSE_BATCH", self.disclose_batch))
+        self.disclose_dry_run = _bool("SILVER_DISCLOSE_DRY_RUN", self.disclose_dry_run)
+        self.disclose_retry_minutes = max(1, _int("SILVER_DISCLOSE_RETRY_MINUTES", self.disclose_retry_minutes))
+        self.disclose_max_attempts = max(1, _int("SILVER_DISCLOSE_MAX_ATTEMPTS", self.disclose_max_attempts))
+        self.abusech_auth_key = _str("ABUSECH_AUTH_KEY", "")
+        self.spamhaus_api_key = _str("SPAMHAUS_API_KEY", "")
+        self.threatfox_malware = _str("SILVER_THREATFOX_MALWARE", "")
+        self.threatfox_api = _str("SILVER_THREATFOX_API", self.threatfox_api).rstrip("/")
+        self.malwarebazaar_api = _str("SILVER_MALWAREBAZAAR_API", self.malwarebazaar_api).rstrip("/")
+        self.spamhaus_api = _str("SILVER_SPAMHAUS_API", self.spamhaus_api).rstrip("/")
 
         self.monitor_tick_seconds = _int("SILVER_MONITOR_TICK", self.monitor_tick_seconds)
         self.default_watch_interval_minutes = _int("SILVER_WATCH_INTERVAL", self.default_watch_interval_minutes)
@@ -497,6 +536,19 @@ class Settings:
     @property
     def neo4j_ready(self) -> bool:
         return bool(self.neo4j_uri and self.neo4j_password)
+
+    @property
+    def abusech_ready(self) -> bool:
+        return bool(self.abusech_auth_key)
+
+    @property
+    def spamhaus_ready(self) -> bool:
+        return bool(self.spamhaus_api_key)
+
+    @property
+    def disclose_ready(self) -> bool:
+        """至少有一个渠道配了凭据，自动分发才有实际意义。"""
+        return bool(self.disclose_enabled and (self.abusech_ready or self.spamhaus_ready))
 
     @property
     def icp_ready(self) -> bool:
@@ -565,6 +617,10 @@ class Settings:
             # 举报是「服务端备料 + 浏览器代填」，本机随时可生成材料；
             # 能不能一步跳到表单，取决于用户浏览器里装没装扩展。
             "report": "material+fill" if self.report_extension_token else "material+fill-local",
+            "disclose": (
+                "off" if not self.disclose_enabled
+                else ("dry-run" if (self.disclose_dry_run or not self.disclose_ready) else "live")
+            ),
         }
 
 

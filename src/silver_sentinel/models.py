@@ -555,3 +555,65 @@ class ReviewItem(Base):
     __table_args__ = (
         Index("ix_review_state_created", "state", "created_at"),
     )
+
+
+# ---------------------------------------------------------------- 自动分发
+# 一条审查通过的工单，会被自动投递到多个外部情报渠道（ThreatFox / MalwareBazaar /
+# Spamhaus）。每个渠道一条独立记录，用于幂等、回执、失败重试。
+# 为什么不放 ReviewItem 里塞几个字段：渠道数量会增长、每个渠道的状态/回执/重试
+# 各不相同，塞进主表会让「一条工单 N 个渠道」退化成固定列，长期不可维护。
+DISCLOSE_PENDING = "pending"
+DISCLOSE_SENT = "sent"
+DISCLOSE_FAILED = "failed"
+DISCLOSE_SKIPPED = "skipped"
+DISCLOSE_STATES = (DISCLOSE_PENDING, DISCLOSE_SENT, DISCLOSE_FAILED, DISCLOSE_SKIPPED)
+DISCLOSE_STATE_LABELS = {
+    DISCLOSE_PENDING: "待提交",
+    DISCLOSE_SENT: "已提交",
+    DISCLOSE_FAILED: "失败待重试",
+    DISCLOSE_SKIPPED: "已跳过",
+}
+
+# 渠道标识：与 report/disclose.py 的适配器 key 一致
+CHANNEL_THREATFOX = "threatfox"
+CHANNEL_MALWARE_BAZAAR = "malwarebazaar"
+CHANNEL_SPAMHAUS = "spamhaus"
+DISCLOSE_CHANNELS = (CHANNEL_THREATFOX, CHANNEL_MALWARE_BAZAAR, CHANNEL_SPAMHAUS)
+
+
+class DisclosureRecord(Base):
+    """审查通过工单向单个外部渠道的自动分发记录。
+
+    (review_item_id, channel) 唯一 → 同一工单同一渠道只提交一次，重复调度幂等。
+    dry-run 也落记录（payload 存 JSON），便于「无凭据时验证全流程」。
+    """
+
+    __tablename__ = "disclosure_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    review_item_id: Mapped[int] = mapped_column(
+        ForeignKey("review_items.id", ondelete="CASCADE"), index=True
+    )
+    channel: Mapped[str] = mapped_column(String(24), index=True)
+    state: Mapped[str] = mapped_column(String(16), default=DISCLOSE_PENDING, index=True)
+
+    # 提交载荷快照（脱敏，不含任何凭据），dry-run 时可查看将提交什么
+    payload: Mapped[str] = mapped_column(Text, default="")
+    # 外部回执 / 服务端响应摘要（截断，不落完整 token 或大对象）
+    response: Mapped[str] = mapped_column(Text, default="")
+    # 失败原因
+    error: Mapped[str] = mapped_column(Text, default="")
+    # 是否 dry-run：凭据未配置时只生成载荷不真正发出
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    review_item: Mapped[ReviewItem] = relationship()
+
+    __table_args__ = (
+        Index("ix_disclosure_item_channel", "review_item_id", "channel", unique=True),
+        Index("ix_disclosure_state_retry", "state", "next_retry_at"),
+    )

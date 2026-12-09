@@ -234,10 +234,15 @@ async function loadReviewDetail(id) {
           <div class="notice ok">举报材料已生成：<code>${escapeHtml(item.bundle_code)}</code>
             <button class="btn ghost sm" data-rd="openbundle">查看/下载</button></div>
         ` : ""}
+        ${(item.state === "approved" || item.state === "reported") ? `
+          <div class="section-title">自动分发 <span class="hint">approved 后自动投递到情报渠道</span></div>
+          <div id="review-disclose" class="disclose-box"><span class="dim">正在读取分发状态…</span></div>
+        ` : ""}
         <div id="review-msg"></div>
       </div>`;
 
     bindReviewDetail(a, item);
+    if (item.state === "approved" || item.state === "reported") loadDisclose(item.id);
     box.scrollTop = 0;
   } catch (e) {
     box.innerHTML = `<div class="empty">加载证据失败：${escapeHtml(e.message)}</div>`;
@@ -249,6 +254,42 @@ async function fetchPageText(assetId) {
     const d = await api(`/api/assets/${assetId}/page-text`);
     return d.text || "";
   } catch (e) { return ""; }
+}
+
+const DISCLOSE_LABEL = {
+  threatfox: "ThreatFox",
+  malwarebazaar: "MalwareBazaar",
+  spamhaus: "Spamhaus TIC",
+};
+const DISCLOSE_STATE_LABEL = {
+  pending: "待提交", sent: "已提交", failed: "失败待重试", skipped: "已跳过",
+};
+
+async function loadDisclose(itemId) {
+  const box = document.querySelector("#review-disclose");
+  if (!box) return;
+  try {
+    const d = await api(`/api/review/${itemId}/disclose`);
+    const recs = d.records || [];
+    if (!recs.length) {
+      box.innerHTML = `<div class="notice">分发记录将在下一轮自动建立（约 5 分钟内）。</div>`;
+      return;
+    }
+    box.innerHTML = `<div class="disclose-grid">${recs.map(r => {
+      const stateCls = r.state === "sent" ? "ok" : (r.state === "failed" ? "bad" : "");
+      const detail = r.dry_run ? "dry-run（载荷已生成，未真正发出）"
+        : (r.error ? escapeHtml(r.error) : (r.response ? escapeHtml(r.response.slice(0, 80)) : ""));
+      return `<div class="disclose-row">
+        <div class="dc-head"><b>${DISCLOSE_LABEL[r.channel] || escapeHtml(r.channel)}</b>
+          <span class="badge ${stateCls}">${DISCLOSE_STATE_LABEL[r.state] || escapeHtml(r.state)}</span>
+          ${r.dry_run ? `<span class="badge">预览</span>` : ""}</div>
+        ${detail ? `<div class="dc-detail dim">${detail}</div>` : ""}
+        ${r.attempts ? `<div class="dc-attempts dim">尝试 ${r.attempts} 次${r.sent_at ? " · " + fmtTime(r.sent_at) : ""}</div>` : ""}
+      </div>`;
+    }).join("")}</div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="notice warn">分发状态读取失败：${escapeHtml(e.message)}</div>`;
+  }
 }
 
 function bindReviewDetail(asset, item) {

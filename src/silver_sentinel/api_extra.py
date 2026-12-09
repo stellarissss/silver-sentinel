@@ -44,9 +44,11 @@ from .models import (
     TIER_WATCH,
     Asset,
     Campaign,
+    DisclosureRecord,
     DiscoveryEvent,
     KeywordHit,
     ReportBundle,
+    ReviewItem,
     TaskRun,
     WatchTarget,
 )
@@ -1232,6 +1234,11 @@ class ReceiveIn(BaseModel):
     note: str = ""
 
 
+class DiscloseRunIn(BaseModel):
+    item_id: int | None = None   # 指定工单；留空则跑一轮全量待办
+    limit: int = 20
+
+
 @router.get("/api/review/stats")
 def review_stats() -> dict[str, Any]:
     from .report import review as rv
@@ -1348,3 +1355,53 @@ def review_remove(item_id: int) -> dict[str, Any]:
             return rv.remove(session, item_id)
         except LookupError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+
+# ---------------------------------------------------------------- 自动分发（P0）
+# 审查通过后全自动投递到外部威胁情报渠道，实现间接拦截。
+# 凭据未配置时全部走 dry-run：载荷照常生成落库，界面可预览「将提交什么」。
+
+
+@router.get("/api/disclose/status")
+def disclose_status() -> dict[str, Any]:
+    from .report import disclose
+
+    with session_scope() as session:
+        snap = disclose.status_snapshot(session)
+    from .worker import stats as worker_stats
+
+    snap["worker"] = (worker_stats().get("disclose") or {})
+    return snap
+
+
+@router.get("/api/review/{item_id}/disclose")
+def disclose_for_item(item_id: int) -> dict[str, Any]:
+    from .report import disclose
+
+    with session_scope() as session:
+        return {"item_id": item_id, "records": disclose.records_for_item(session, item_id)}
+
+
+@router.post("/api/disclose/run")
+def disclose_run(payload: DiscloseRunIn) -> dict[str, Any]:
+    """手动触发一轮分发。生产由后台线程自动跑，此端点用于即时验证/补跑。"""
+    from .report import disclose
+
+    with session_scope() as session:
+        if payload.item_id is not None:
+            item = session.get(ReviewItem, payload.item_id)
+            if item is None:
+                raise HTTPException(404, "审查工单不存在")
+            if item.state != "approved":
+                raise HTTPException(400, f"仅 approved 工单可分发（当前 {item.state}）")
+            disclose.ensure_records(session, payload.item_id)
+            recs = list(
+                session.scalars(
+                    select(DisclosureRecord).where(
+                        DisclosureRecord.review_item_id == payload.item_id
+                    ).order_by(DisclosureRecord.id)
+                ).all()
+            )
+            results = [disclose.process_record(session, rec) for rec in recs]
+            return {"item_id": payload.item_id, "processed": len(results), "results": results}
+        return disclose.run_once(session, limit=payload.limit)

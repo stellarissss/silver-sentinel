@@ -2368,6 +2368,19 @@ table.data tbody tr.group-member:hover td { background: var(--surface-2); }
 .notice.ok .notice-dot { background: var(--ok); }
 .review-detail code { font-family: var(--mono, monospace); font-size: 12px; color: var(--accent); }
 
+/* 自动分发状态卡：每个渠道一行，dry-run/失败一眼可辨 */
+.disclose-box { margin: 4px 0 12px; }
+.disclose-grid { display: grid; gap: 8px; }
+.disclose-row {
+  border: 1px solid var(--rule); border-radius: 6px; padding: 8px 10px;
+  background: var(--panel-2, rgba(127,127,127,.04));
+}
+.dc-head { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.dc-head .badge.ok { color: var(--ok); }
+.dc-head .badge.bad { color: var(--danger, #e5484d); }
+.dc-detail { font-size: 12px; margin-top: 4px; line-height: 1.5; word-break: break-word; }
+.dc-attempts { font-size: 11px; margin-top: 3px; }
+
 /* 响应式：窄屏改单列，统计卡两列 */
 @media (max-width: 900px) {
   .review-layout { grid-template-columns: 1fr; }
