@@ -199,25 +199,43 @@ class DiscloseWorker:
         self.last: dict[str, Any] = {}
 
     def tick(self) -> int:
-        from .report import disclose
+        """v1.17 起：只生成草稿，绝不自动提交。
+
+        P0 的 disclose.run_once 会直接 POST 到外部渠道，与「材料先生成、由人亲自
+        确认发送」冲突。这里改为给 approved 工单补齐可编辑草稿；真正的提交只在
+        前端点「确认发送」时由 drafts.send_draft 触发，且默认 dry-run。
+        """
+        from .report import drafts
 
         t0 = time.monotonic()
         with session_scope() as s:
-            result = disclose.run_once(s)
-        n = int(result.get("processed") or 0)
+            # 所有 approved 且尚无草稿的工单，补齐草稿（幂等，不覆盖人工稿）
+            from sqlalchemy import select
+
+            from .models import REVIEW_APPROVED, ReviewItem
+
+            ids = list(s.scalars(
+                select(ReviewItem.id).where(ReviewItem.state == REVIEW_APPROVED).order_by(ReviewItem.id)
+            ).all())
+            made = 0
+            for iid in ids:
+                item = s.get(ReviewItem, iid)
+                if item is None:
+                    continue
+                drafts.ensure_drafts(
+                    s, item.asset_id, review_item_id=iid, harm_override=item.harm or ""
+                )
+                made += 1
+        n = int(made)
         self.runs += 1
         self.processed += n
-        states = result.get("by_state") or {}
-        self.sent += int(states.get("sent", 0))
-        self.failed += int(states.get("failed", 0))
-        self.last = {**result, "elapsed": round(time.monotonic() - t0, 2)}
+        self.last = {"prepared": n, "elapsed": round(time.monotonic() - t0, 2), "mode": "drafts-only"}
         beat("disclose", runs=self.runs, processed=self.processed, sent=self.sent,
-             failed=self.failed, **{f"state_{k}": v for k, v in states.items()})
+             failed=self.failed, prepared=n, mode="drafts-only")
         return n
 
     def run_forever(self) -> None:
-        log.info("自动分发线程已启动，间隔 %ss（mode=%s）", self.interval,
-                 "dry-run" if (settings.disclose_dry_run or not settings.disclose_ready) else "live")
+        log.info("举报备料线程已启动（只生成草稿、不自动提交），间隔 %ss", self.interval)
         while not _STOP.is_set():
             try:
                 self.tick()
@@ -456,9 +474,9 @@ def stats() -> dict[str, Any]:
     disclose = hb.get("disclose") or {}
     out["disclose"] = {
         "enabled": settings.disclose_enabled,
+        "mode": "drafts-only",  # v1.17：只备料，提交完全由人工确认触发
         "runs": disclose.get("runs", 0),
-        "sent": disclose.get("sent", 0),
-        "failed": disclose.get("failed", 0),
+        "prepared": disclose.get("prepared", 0),
         "last_processed": disclose.get("processed", 0),
         "age_s": round(time.monotonic() - disclose["at"], 1) if disclose.get("at") else None,
         "error": disclose.get("error", ""),

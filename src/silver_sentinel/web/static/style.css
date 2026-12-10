@@ -2394,3 +2394,56 @@ table.data tbody tr.group-member:hover td { background: var(--surface-2); }
   .review-list, .review-detail { max-height: none; }
   .review-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* ---------------- 举报工作台（P1/P2 草稿） ---------------- */
+.draft-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.draft-filters .chip { cursor: pointer; }
+
+/* 流程指示：编辑 → 确认 → 发送 */
+.draft-flow {
+  display: flex; align-items: center; gap: 6px; margin-bottom: 14px;
+  padding-bottom: 12px; border-bottom: 1px solid var(--rule);
+}
+.df-step {
+  font-size: 12px; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid var(--rule-2); color: var(--ink-2); white-space: nowrap;
+}
+.df-step.done { border-color: var(--ok); color: var(--ok); }
+.df-step.on { border-color: var(--accent); color: var(--accent); background: var(--accent-line, transparent); font-weight: 600; }
+
+.draft-savebar { display: flex; justify-content: flex-end; margin-bottom: 6px; min-height: 18px; }
+.draft-savebar .hint { font-size: 12px; }
+.draft-savebar .chip.on { color: var(--ok); }
+
+.draft-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+.draft-field > label { font-size: 12px; color: var(--ink-2); text-transform: none; }
+.draft-fields {
+  border: 1px solid var(--rule); border-radius: var(--radius);
+  padding: 10px 12px; background: var(--panel-2, rgba(127,127,127,.04));
+}
+.draft-fields .inp {
+  width: 100%; padding: 7px 9px; font: inherit; font-size: 13px;
+  background: var(--surface); color: var(--ink);
+  border: 1px solid var(--rule-2); border-radius: var(--radius);
+}
+.draft-fields .inp:focus { outline: none; border-color: var(--accent-line); }
+.report-input.sm { font-size: 12px; line-height: 1.5; }
+.report-input.over { border-color: var(--danger, #e5484d); }
+.draft-actions { margin-top: 6px; }
+
+/* 回流核验列表 */
+.verify-list { display: grid; gap: 8px; padding: 12px; }
+.verify-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 8px 10px; border: 1px solid var(--rule);
+  border-radius: 6px; font-size: 12px;
+}
+.verify-row .chip.on { color: var(--ok); }
+.verify-row .chip.warn { color: var(--warn, #d9a441); }
+.verify-row a { margin-left: auto; }
+
+/* 窄屏：流程指示可换行 */
+@media (max-width: 640px) {
+  .draft-flow { flex-wrap: wrap; }
+  .verify-row a { margin-left: 0; }
+}

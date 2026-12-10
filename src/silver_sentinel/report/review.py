@@ -182,6 +182,16 @@ def decide(
         asset.reviewed_by = reviewer or item.reviewer or "reviewer"
         asset.reviewed_at = item.reviewed_at
         asset.dismiss_reason = ""
+        # 立即生成可编辑草稿（只落库、零外部副作用），不必等后台线程。
+        # 这样审查人点完「确认恶意」切到草稿工作台就能马上编辑。
+        try:
+            from . import drafts as drafts_mod
+
+            drafts_mod.ensure_drafts(
+                session, asset.id, review_item_id=item.id, harm_override=item.harm or ""
+            )
+        except Exception:  # noqa: BLE001 备料失败不能让审查判定回滚
+            pass
     else:
         item.state = REVIEW_REJECTED
         asset.tier = TIER_DISMISSED

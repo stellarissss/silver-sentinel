@@ -617,3 +617,136 @@ class DisclosureRecord(Base):
         Index("ix_disclosure_item_channel", "review_item_id", "channel", unique=True),
         Index("ix_disclosure_state_retry", "state", "next_retry_at"),
     )
+
+
+# ---------------------------------------------------------------- 统一举报草稿工作台
+# P0 是「approved 后全自动提交」，人看不到也改不了载荷。P2 起改为「材料先生成草稿、
+# 人工在前端修改、由人亲自确认发送」。一个表统管全部渠道，避免每个渠道一套草稿逻辑。
+# 渠道分三组，决定「发送」的语义：
+#   domestic  国内举报（12377/12321/...）——永远不在服务端自动 POST，只打开举报页由人提交；
+#   intel     情报渠道（ThreatFox/MalwareBazaar/Spamhaus）——人工确认后可走官方 API 提交；
+#   semi      半自动表单（Google/APWG）——无 API，打开页面由人过验证码提交。
+DRAFT_DRAFT = "draft"        # 草稿：可编辑
+DRAFT_READY = "ready"        # 人工已确认：锁定待发送
+DRAFT_SENT = "sent"          # 已发送/已登记回执
+DRAFT_REJECTED = "rejected"  # 弃用
+DRAFT_STATES = (DRAFT_DRAFT, DRAFT_READY, DRAFT_SENT, DRAFT_REJECTED)
+DRAFT_STATE_LABELS = {
+    DRAFT_DRAFT: "草稿·可编辑",
+    DRAFT_READY: "已确认·待发送",
+    DRAFT_SENT: "已发送",
+    DRAFT_REJECTED: "已弃用",
+}
+
+GROUP_DOMESTIC = "domestic"
+GROUP_INTEL = "intel"
+GROUP_SEMI = "semi"
+DRAFT_GROUPS = (GROUP_DOMESTIC, GROUP_INTEL, GROUP_SEMI)
+DRAFT_GROUP_LABELS = {
+    GROUP_DOMESTIC: "国内举报",
+    GROUP_INTEL: "情报渠道",
+    GROUP_SEMI: "半自动表单",
+}
+
+
+class ReportWorkDraft(Base):
+    """一条可编辑的举报材料草稿（按资产 × 渠道唯一）。
+
+    设计约束：
+    * 生成只写草稿，绝不触发任何外部提交；提交动作必须由人点「确认发送」，
+      且仅 intel 组在关闭 dry-run、凭据齐备时才真正走 API。
+    * origin_body / origin_payload 保存机器生成原文，前端「恢复默认」据此回滚，
+      人工修改永远不会被下一次重新生成静默覆盖（除非显式点「重新生成」）。
+    * body / payload 是人工可改的正文与结构化字段；payload 存 JSON 文本，
+      不同渠道字段不同，前端按 channel 渲染对应编辑控件。
+    * code 是短码，供前端与回执稳定引用；asset_id+channel 唯一保证幂等。
+    """
+
+    __tablename__ = "report_drafts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    asset_id: Mapped[int] = mapped_column(
+        ForeignKey("assets.id", ondelete="CASCADE"), index=True
+    )
+    review_item_id: Mapped[int | None] = mapped_column(
+        ForeignKey("review_items.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    channel: Mapped[str] = mapped_column(String(32), index=True)
+    channel_group: Mapped[str] = mapped_column(String(16), default=GROUP_DOMESTIC, index=True)
+    channel_name: Mapped[str] = mapped_column(String(120), default="")
+    entry_url: Mapped[str] = mapped_column(Text, default="")
+    state: Mapped[str] = mapped_column(String(16), default=DRAFT_DRAFT, index=True)
+
+    harm_type: Mapped[str] = mapped_column(String(24), default="")
+    harm_label: Mapped[str] = mapped_column(String(120), default="")
+    subject: Mapped[str] = mapped_column(Text, default="")
+    body: Mapped[str] = mapped_column(Text, default="")
+    origin_body: Mapped[str] = mapped_column(Text, default="")
+    payload: Mapped[str] = mapped_column(Text, default="")       # JSON 文本，人工可改
+    origin_payload: Mapped[str] = mapped_column(Text, default="")  # 机器生成原文，供回滚
+    body_limit: Mapped[int] = mapped_column(Integer, default=0)
+    evidence_count: Mapped[int] = mapped_column(Integer, default=0)
+    file_refs: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # zip/pdf/入口
+    guide: Mapped[list[str]] = mapped_column(JSON, default=list)          # 人工填报要点
+
+    # 安全门禁：默认 dry-run；只有人工显式确认 + 关闭 dry-run + 凭据齐备才真发。
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=True)
+    confirmed_by: Mapped[str] = mapped_column(String(80), default="")
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    receipt: Mapped[str] = mapped_column(Text, default="")
+    response: Mapped[str] = mapped_column(Text, default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    note: Mapped[str] = mapped_column(Text, default="")          # 人工备注/起草说明
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    asset: Mapped[Asset] = relationship()
+    review_item: Mapped[ReviewItem] = relationship()
+
+    __table_args__ = (
+        Index("ix_draft_asset_channel", "asset_id", "channel", unique=True),
+        Index("ix_draft_state_group", "state", "channel_group"),
+    )
+
+
+# ---------------------------------------------------------------- P2 回流验证
+# 已发送的草稿，回头查「外部渠道是否真的收录/拦截了」，并回写状态。
+# 只存只读查询结果，不触发任何提交。未拦截的标记 needs_followup 供二次提醒。
+VERIFY_PENDING = "pending"
+VERIFY_LISTED = "listed"        # 已收录/已拦截
+VERIFY_NOT_LISTED = "not_listed"  # 查询成功但未收录
+VERIFY_MANUAL = "manual"        # 渠道无公开查询接口，需人工去 dashboard 核对
+VERIFY_ERROR = "error"
+VERIFY_STATES = (VERIFY_PENDING, VERIFY_LISTED, VERIFY_NOT_LISTED, VERIFY_MANUAL, VERIFY_ERROR)
+
+
+class VerificationRecord(Base):
+    """一次外部渠道的回流核验结果（只读，不提交）。"""
+
+    __tablename__ = "verification_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    draft_code: Mapped[str] = mapped_column(String(32), index=True)
+    asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"), index=True)
+    channel: Mapped[str] = mapped_column(String(32), index=True)
+    state: Mapped[str] = mapped_column(String(16), default=VERIFY_PENDING, index=True)
+    # 查询用的 IOC / 哈希快照
+    ioc: Mapped[str] = mapped_column(Text, default="")
+    # 查询响应摘要（脱敏，无凭据）
+    detail: Mapped[str] = mapped_column(Text, default="")
+    # 外部参考链接（如 abuse.ch 的 IOC 详情页 / dashboard）
+    reference: Mapped[str] = mapped_column(Text, default="")
+    # 是否需要二次提醒（查询成功但未收录）
+    needs_followup: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    followup_note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_verify_draft_channel", "draft_code", "channel", unique=True),
+        Index("ix_verify_followup", "needs_followup", "state"),
+    )

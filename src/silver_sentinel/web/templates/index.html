@@ -54,6 +54,10 @@
         <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M9 11l2 2 4-4"/><rect x="3.5" y="3.5" width="17" height="17" rx="2.5"/></svg></span>
         <span>审查池</span><span class="dot" id="dot-review"></span>
       </button>
+      <button class="nav-item" data-view="drafts" title="举报工作台">
+        <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M5 3.5h9l4.5 4.5v12.5H5z"/><path d="M14 3.5V8h4.5M8 12h7M8 16h7"/></svg></span>
+        <span>举报工作台</span><span class="dot" id="dot-drafts"></span>
+      </button>
       <button class="nav-item" data-view="graph" title="关系图谱">
         <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="6" cy="7" r="2.6"/><circle cx="18" cy="7" r="2.6"/><circle cx="12" cy="18" r="2.6"/><path d="M8.1 8.6l2.4 6.9M15.9 8.6l-2.4 6.9M8.6 7h6.8"/></svg></span>
         <span>关系图谱</span>
@@ -370,6 +374,34 @@
       </div>
     </section>
 
+    <!-- 举报工作台（P1/P2）：草稿先生成、人工可编辑、亲自确认发送 -->
+    <section class="view" id="view-drafts">
+      <div class="review-stats" id="draft-stats"></div>
+      <div class="review-toolbar">
+        <div class="draft-filters" id="draft-filters"></div>
+        <span class="hint" id="draft-mode-hint"></span>
+      </div>
+      <div class="review-layout">
+        <div class="review-list-wrap panel">
+          <div class="panel-head"><h2>草稿列表</h2><span class="hint" id="draft-count"></span></div>
+          <div id="draft-list" class="review-list"></div>
+          <div class="pager" id="draft-pager"></div>
+        </div>
+        <div class="review-detail-wrap panel">
+          <div class="panel-head"><h2>编辑与发送</h2></div>
+          <div id="draft-detail" class="review-detail">
+            <div class="empty">从左侧选一条草稿开始编辑。</div>
+          </div>
+        </div>
+      </div>
+      <div class="panel" style="margin-top:14px">
+        <div class="panel-head"><h2>回流核验</h2>
+          <button class="btn ghost sm" id="btn-verify-run" onclick="draftsVerify(false)">核验已发送（只读）</button>
+        </div>
+        <div id="verify-list" class="verify-list"><div class="empty">还没有核验记录。发送草稿后可在这里查外部渠道是否收录。</div></div>
+      </div>
+    </section>
+
     <!-- 团伙 -->
     <section class="view" id="view-campaigns">
       <div class="panel">
@@ -580,6 +612,7 @@
 
 <script src="/static/app.js?v={{ version }}"></script>
 <script src="/static/review.js?v={{ version }}"></script>
+<script src="/static/drafts.js?v={{ version }}"></script>
 <script src="/static/report.js?v={{ version }}"></script>
 <script src="/static/views.js?v={{ version }}"></script>
 <script src="/static/ui.js?v={{ version }}"></script>

@@ -1467,3 +1467,242 @@ def disclose_run(payload: DiscloseRunIn) -> dict[str, Any]:
             results = [disclose.process_record(session, rec) for rec in recs]
             return {"item_id": payload.item_id, "processed": len(results), "results": results}
         return disclose.run_once(session, limit=payload.limit)
+
+
+# ---------------------------------------------------------------- 举报草稿工作台（P1/P2）
+# 材料先生成草稿、人工可编辑、由人亲自确认发送。所有端点的「发送」默认 dry-run，
+# 且 domestic/semi 组永不自动 POST。首个举报完全由用户在前端起草与确认。
+
+class DraftUpdateIn(BaseModel):
+    subject: str | None = None
+    body: str | None = None
+    payload: str | None = None      # JSON 文本
+    note: str | None = None
+    editor: str = ""
+
+
+class DraftConfirmIn(BaseModel):
+    editor: str = "operator"
+    undo: bool = False
+
+
+class DraftEnsureIn(BaseModel):
+    asset_id: int
+    review_item_id: int | None = None
+    channels: list[str] | None = None
+    harm: str = ""
+    overwrite: bool = False
+
+
+class DraftBlankIn(BaseModel):
+    asset_id: int
+    channel: str
+    review_item_id: int | None = None
+    body: str = ""
+
+
+class DraftSendIn(BaseModel):
+    # 开发/首次举报阶段强制 dry-run；只有用户显式关掉且配置允许才真发。
+    force_dry_run: bool = True
+
+
+class DraftReceiptIn(BaseModel):
+    receipt: str = ""
+    note: str = ""
+
+
+@router.get("/api/drafts/stats")
+def drafts_stats() -> dict[str, Any]:
+    from .report import drafts
+
+    with session_scope() as session:
+        return drafts.stats(session)
+
+
+@router.get("/api/drafts/groups")
+def drafts_groups() -> dict[str, Any]:
+    """渠道分组与可用渠道，供前端构造筛选器。"""
+    from .report import drafts as d
+
+    return {
+        "groups": [
+            {"key": k, "label": v} for k, v in d.DRAFT_GROUP_LABELS.items()
+        ] if hasattr(d, "DRAFT_GROUP_LABELS") else [],
+        "intel": d.INTEL_CHANNELS,
+        "semi": d.SEMI_CHANNELS,
+    }
+
+
+@router.get("/api/drafts/items")
+def drafts_items(
+    state: str = "",
+    group: str = "",
+    channel: str = "",
+    limit: int = Query(default=60, le=200),
+    offset: int = 0,
+) -> dict[str, Any]:
+    from .report import drafts
+
+    with session_scope() as session:
+        return drafts.list_drafts(session, state=state, group=group, channel=channel, limit=limit, offset=offset)
+
+
+@router.get("/api/drafts/{code}")
+def drafts_get(code: str) -> dict[str, Any]:
+    from .report import drafts
+
+    with session_scope() as session:
+        try:
+            return drafts.get_draft(session, code)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/api/drafts/ensure")
+def drafts_ensure(payload: DraftEnsureIn) -> dict[str, Any]:
+    """为资产生成草稿（幂等，不覆盖人工稿，零外部副作用）。"""
+    from .report import drafts
+
+    with session_scope() as session:
+        try:
+            rows = drafts.ensure_drafts(
+                session, payload.asset_id,
+                review_item_id=payload.review_item_id,
+                channels=payload.channels,
+                harm_override=payload.harm,
+                overwrite=payload.overwrite,
+            )
+            return {"created": len(rows), "items": [drafts.as_dict(r) for r in rows]}
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/api/drafts/blank")
+def drafts_blank(payload: DraftBlankIn) -> dict[str, Any]:
+    """从零起草一份（用户亲自起草入口，不套机器文案）。"""
+    from .report import drafts
+
+    with session_scope() as session:
+        try:
+            row = drafts.create_blank(
+                session, payload.asset_id, payload.channel,
+                review_item_id=payload.review_item_id, body=payload.body,
+            )
+            return drafts.as_dict(row)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@router.put("/api/drafts/{code}")
+def drafts_update(code: str, payload: DraftUpdateIn) -> dict[str, Any]:
+    from .report import drafts
+
+    with session_scope() as session:
+        try:
+            row = drafts.update_draft(
+                session, code,
+                subject=payload.subject, body=payload.body,
+                payload=payload.payload, note=payload.note, editor=payload.editor,
+            )
+            return drafts.as_dict(row)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/api/drafts/{code}/reset")
+def drafts_reset(code: str) -> dict[str, Any]:
+    from .report import drafts
+
+    with session_scope() as session:
+        try:
+            return drafts.as_dict(drafts.reset_draft(session, code))
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/api/drafts/{code}/confirm")
+def drafts_confirm(code: str, payload: DraftConfirmIn) -> dict[str, Any]:
+    from .report import drafts
+
+    with session_scope() as session:
+        try:
+            return drafts.as_dict(
+                drafts.confirm_draft(session, code, editor=payload.editor, undo=payload.undo)
+            )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/api/drafts/{code}/reject")
+def drafts_reject(code: str) -> dict[str, Any]:
+    from .report import drafts
+
+    with session_scope() as session:
+        try:
+            return drafts.as_dict(drafts.reject_draft(session, code))
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/api/drafts/{code}/send")
+def drafts_send(code: str, payload: DraftSendIn) -> dict[str, Any]:
+    """发送草稿。默认 force_dry_run=True，开发期绝不真正发出。"""
+    from .report import drafts
+
+    with session_scope() as session:
+        try:
+            return drafts.send_draft(session, code, force_dry_run=payload.force_dry_run)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/api/drafts/{code}/receipt")
+def drafts_receipt(code: str, payload: DraftReceiptIn) -> dict[str, Any]:
+    from .report import drafts
+
+    with session_scope() as session:
+        try:
+            return drafts.as_dict(
+                drafts.register_receipt(session, code, receipt=payload.receipt, note=payload.note)
+            )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+# ---------------------------------------------------------------- P2 回流验证
+class VerifyRunIn(BaseModel):
+    code: str = ""
+    dry_run: bool = True   # 默认只读不联网；显式关掉才查官方只读端点
+
+
+@router.post("/api/verify/run")
+def verify_run(payload: VerifyRunIn) -> dict[str, Any]:
+    """回流核验：查外部渠道是否收录了已发送资产，未收录标记二次提醒。默认 dry_run。"""
+    from .report import reflow
+
+    with session_scope() as session:
+        return reflow.run_verification(session, code=payload.code, dry_run=payload.dry_run)
+
+
+@router.get("/api/verify/records")
+def verify_records(
+    needs_followup: bool | None = None,
+    limit: int = Query(default=100, le=300),
+) -> dict[str, Any]:
+    from .report import reflow
+
+    with session_scope() as session:
+        rows = reflow.list_records(session, needs_followup=needs_followup, limit=limit)
+        return {"items": rows, "total": len(rows)}
