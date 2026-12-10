@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "silver-sentinel"
-version = "1.16.26"
+dynamic = ["version"]
 description = "银发哨兵：涉老诈骗的持续发现、动态取证、图谱归因与处置闭环"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -93,6 +93,11 @@ silver_sentinel = [
 testpaths = ["tests"]
 pythonpath = ["src"]
 filterwarnings = ["ignore::DeprecationWarning"]
+
+# 版本号唯一来源：src/silver_sentinel/__init__.py 的 __version__
+# 避免 pyproject 与代码两处各写一份、升级时漏改（v1.16.27 修正）
+[tool.setuptools.dynamic]
+version = {attr = "silver_sentinel.__version__"}
 
 [tool.ruff]
 line-length = 110
