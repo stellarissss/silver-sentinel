@@ -29,6 +29,7 @@ from typing import Any
 
 from sqlalchemy import delete, func, or_, select
 
+from . import runtime_settings
 from .config import settings
 from .db import session_scope
 from .domain import utcnow
@@ -481,6 +482,21 @@ def stats() -> dict[str, Any]:
         "age_s": round(time.monotonic() - disclose["at"], 1) if disclose.get("at") else None,
         "error": disclose.get("error", ""),
     }
+    # L1 闭环稳态控制器状态
+    stability = hb.get("stability") or {}
+    try:
+        from .stability import get_controller
+
+        ctrl_snap = get_controller().snapshot()
+        ctrl_snap.pop("recent", None)  # stats 里不放最近明细，心跳文件里有
+    except Exception:  # noqa: BLE001
+        ctrl_snap = {"enabled": False}
+    out["stability"] = {
+        **ctrl_snap,
+        "enabled": runtime_settings.get_bool(runtime_settings.STABILITY_ENABLED, True),
+        "age_s": round(time.monotonic() - stability["at"], 1) if stability.get("at") else None,
+        "error": stability.get("error", ""),
+    }
     return out
 
 
@@ -526,6 +542,18 @@ def start_background() -> None:
                 log.warning("巡检失败", exc_info=True)
 
     register("housekeeping", _housekeeping_loop)
+
+    # L1 分层闭环稳态控制器：周期采样 W(t) → 决策 → 分级执行。
+    # 它不直接产出业务数据，而是把「性能」当作被控对象持续调节，
+    # 补上历史上一直缺失的反馈回路（见 docs/58、docs/59）。
+    if runtime_settings.get_bool(runtime_settings.STABILITY_ENABLED, True):
+        try:
+            from .stability_runtime import stability_worker_loop
+
+            register("stability", stability_worker_loop)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("稳定性控制器装配失败：%s", exc)
+
     start_all()
 
 

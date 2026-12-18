@@ -373,6 +373,21 @@ def asset_graph(asset_id: int) -> dict[str, Any]:
 # ---------------------------------------------------------------- 运维
 
 
+def _stability_snapshot() -> dict[str, Any]:
+    """L1 闭环控制器快照，读不到时给关闭态，绝不让运维端点报错。"""
+    from . import runtime_settings
+
+    try:
+        from .stability import get_controller
+
+        snap = get_controller().snapshot()
+        snap.pop("recent", None)
+    except Exception:  # noqa: BLE001
+        snap = {"state": "unavailable", "ratio": 0.0, "trend": "flat"}
+    snap["enabled"] = runtime_settings.get_bool(runtime_settings.STABILITY_ENABLED, True)
+    return snap
+
+
 @router.get("/api/ops/status")
 def ops_status() -> dict[str, Any]:
     sched = get_scheduler()
@@ -401,6 +416,8 @@ def ops_status() -> dict[str, Any]:
         "eventlog": {"seq": log.head()[0], "bytes": log.size_bytes},
         "db": db_stats(),
         "bus": bus.stats(),
+        # L1 闭环稳态：工作集预算控制器的当前状态，供运维页实时观察
+        "stability": _stability_snapshot(),
     }
 
 
@@ -1027,6 +1044,15 @@ class CaptureIn(BaseModel):
     evidence_retain_days: int | None = None
 
 
+class StabilityIn(BaseModel):
+    enabled: bool | None = None
+    budget_ratio: float | None = None
+    interval_seconds: int | None = None
+    backpressure: bool | None = None
+    controlled_restart: bool | None = None
+    memory_high_mb: int | None = None
+
+
 class DiscloseIn(BaseModel):
     abusech_key: str = ""       # 留空表示不修改（掩码不回写）
     spamhaus_key: str = ""      # 留空表示不修改
@@ -1115,6 +1141,35 @@ def settings_capture(payload: CaptureIn) -> dict[str, Any]:
     if payload.evidence_retain_days is not None:
         values[runtime_settings.EVIDENCE_RETAIN_DAYS] = str(
             max(0, min(3650, payload.evidence_retain_days))
+        )
+    if values:
+        runtime_settings.set_many(values, by="web")
+    return runtime_settings.llm_public()
+
+
+@router.post("/api/settings/stability")
+def settings_stability(payload: StabilityIn) -> dict[str, Any]:
+    """L1 闭环稳态控制参数。受控重启默认关闭，需显式开启。"""
+    from . import runtime_settings
+
+    values: dict[str, str] = {}
+    if payload.enabled is not None:
+        values[runtime_settings.STABILITY_ENABLED] = "1" if payload.enabled else "0"
+    if payload.budget_ratio is not None:
+        values[runtime_settings.STABILITY_BUDGET_RATIO] = str(
+            round(max(0.3, min(0.9, payload.budget_ratio)), 2)
+        )
+    if payload.interval_seconds is not None:
+        values[runtime_settings.STABILITY_INTERVAL] = str(
+            max(1, min(60, payload.interval_seconds))
+        )
+    if payload.backpressure is not None:
+        values[runtime_settings.STABILITY_BACKPRESSURE] = "1" if payload.backpressure else "0"
+    if payload.controlled_restart is not None:
+        values[runtime_settings.STABILITY_RESTART] = "1" if payload.controlled_restart else "0"
+    if payload.memory_high_mb is not None:
+        values[runtime_settings.STABILITY_MEMORY_HIGH_MB] = str(
+            max(0, min(16384, payload.memory_high_mb))
         )
     if values:
         runtime_settings.set_many(values, by="web")

@@ -873,6 +873,23 @@ function fillSettings(d) {
   set("#set-swap-limit", cap.swap_limit_mb ?? 256);
   set("#set-min-free", cap.min_free_mem_mb ?? 120);
 
+  // ---- L1 性能稳态控制 ----
+  const sb = d.stability || {};
+  const sbEnabled = $("#set-stability-enabled");
+  if (sbEnabled) sbEnabled.checked = sb.enabled !== false;
+  set("#set-stability-ratio", sb.budget_ratio ?? 0.6);
+  set("#set-stability-interval", sb.interval_seconds ?? 5);
+  const sbBp = $("#set-stability-bp");
+  if (sbBp) sbBp.checked = sb.backpressure !== false;
+  const sbRestart = $("#set-stability-restart");
+  if (sbRestart) sbRestart.checked = !!sb.controlled_restart;
+  const sbState = $("#stability-state");
+  if (sbState) {
+    sbState.textContent = sb.enabled === false
+      ? "已关闭"
+      : `预算 ${Math.round((sb.budget_ratio ?? 0.6) * 100)}% 物理内存 · 每 ${sb.interval_seconds ?? 5}s 采样`;
+  }
+
   // ---- 自动举报分发 ----
   const dc = d.disclose || {};
   const dAbuse = $("#set-disclose-abuse");
@@ -1005,6 +1022,18 @@ function renderRuntime(status) {
     ["事件体积", fmtBytes((status.eventlog || {}).bytes)],
     ["副本", (status.replica || {}).enabled ? (status.replica || {}).backend : "未启用"],
   ];
+  // L1 闭环稳态：把工作集预算控制器状态放进「运行时」，让运维一眼看到
+  // 性能是否处于受控反馈中（而非等下一次卡死才发现）。
+  const st = status.stability || {};
+  if (st.enabled) {
+    const stateLabel = { normal: "正常", watch: "观察", pressure: "承压", critical: "临界" }[st.state] || st.state || "—";
+    const trendLabel = { rising: "↑ 上升", falling: "↓ 下降", flat: "→ 平稳" }[st.trend] || st.trend || "—";
+    const ratioTxt = st.ratio != null ? `${Math.round(st.ratio * 100)}%` : "—";
+    rows.push(["稳态控制", `${stateLabel}（工作集预算 ${ratioTxt}，${trendLabel}）`]);
+    if ((st.consecutive_critical || 0) > 0) {
+      rows.push(["连续临界", `${st.consecutive_critical} 次`]);
+    }
+  }
   el.innerHTML = rows
     .map(([k, v]) => `<div class="status-line"><b>${escapeHtml(k)}</b><span class="muted">${escapeHtml(String(v ?? "—"))}</span></div>`)
     .join("");
@@ -1383,6 +1412,32 @@ document.addEventListener("DOMContentLoaded", () => {
         toast(`保存失败：${e.message}`);
       } finally {
         intensitySave.disabled = false;
+      }
+    });
+  }
+
+  /* ---- 设置：L1 性能稳态控制 ---- */
+  const stabilitySave = $("#btn-stability-save");
+  if (stabilitySave) {
+    stabilitySave.addEventListener("click", async () => {
+      stabilitySave.disabled = true;
+      try {
+        const data = await api("/api/settings/stability", {
+          method: "POST",
+          body: JSON.stringify({
+            enabled: ($("#set-stability-enabled") || {}).checked !== false,
+            budget_ratio: Number(($("#set-stability-ratio") || {}).value || 0.6),
+            interval_seconds: Number(($("#set-stability-interval") || {}).value || 5),
+            backpressure: ($("#set-stability-bp") || {}).checked !== false,
+            controlled_restart: !!($("#set-stability-restart") || {}).checked,
+          }),
+        });
+        if (window.ssRefillSettings) window.ssRefillSettings(data);
+        toast("稳态设置已保存，下一采样周期生效");
+      } catch (e) {
+        toast(`保存失败：${e.message}`);
+      } finally {
+        stabilitySave.disabled = false;
       }
     });
   }

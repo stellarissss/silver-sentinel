@@ -1881,6 +1881,19 @@ def capture_budget() -> CaptureBudget:
     else:
         slots, reason = 1, "常规降速"
 
+    # L1 闭环控制器给出的全局配额上限（受工作集预算约束）。取两者更小，
+    # 让「取证」这一路请求也服从闭环决策——避免控制器在顶层降速、取证却满速
+    # 注入新工作集的开环漏洞。读不到（模块未加载/未启动）时不影响原逻辑。
+    try:
+        from .stability_runtime import capture_cap
+
+        cap = capture_cap()
+        if cap is not None:
+            slots = min(slots, cap)
+            reason += f" [闭环上限={cap}]"
+    except Exception:  # noqa: BLE001
+        pass
+
     _BUDGET_LAST_SLOTS[0] = slots
     return CaptureBudget(slots, avail, swap_used, rate, reason)
 

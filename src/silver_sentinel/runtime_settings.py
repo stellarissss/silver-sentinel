@@ -53,6 +53,14 @@ CAPTURE_BROWSER_DISPOSE = "capture.browser_dispose"  # 1=每条取证后立即�
 CAPTURE_HEAP_TRIM = "capture.heap_trim"              # 1=每轮取证后 malloc_trim 把空闲堆还给 OS
 EVIDENCE_RETAIN_DAYS = "evidence.retain_days"        # 失效资产的证据保留天数，0=关闭自动清理
 
+# L1 分层闭环稳态控制器（stability.py）
+STABILITY_ENABLED = "stability.enabled"                    # 1=开启闭环控制器 / 0=关闭
+STABILITY_BUDGET_RATIO = "stability.budget_ratio"           # 工作集预算 = 物理内存 × 此比例
+STABILITY_INTERVAL = "stability.interval_seconds"           # 控制器 tick 间隔（秒）
+STABILITY_BACKPRESSURE = "stability.backpressure"           # 1=critical 时启用 cgroup MemoryHigh
+STABILITY_RESTART = "stability.controlled_restart"          # 1=连续 critical 时受控重启（最后手段）
+STABILITY_MEMORY_HIGH_MB = "stability.memory_high_mb"       # MemoryHigh 背压值（MB），0=按预算自动
+
 # 自动分发凭据（P0）：abuse.ch Auth-Key + Spamhaus API Key。
 # 与 LLM key 同策略——只落本地 SQLite，接口只回掩码，绝不进仓库/日志/证据包。
 DISCLOSE_ABUSECH_KEY = "disclose.abusech_key"
@@ -87,6 +95,12 @@ DEFAULTS: dict[str, str] = {
     CAPTURE_BROWSER_DISPOSE: "1",
     CAPTURE_HEAP_TRIM: "1",
     EVIDENCE_RETAIN_DAYS: "30",
+    STABILITY_ENABLED: "1",
+    STABILITY_BUDGET_RATIO: "0.60",
+    STABILITY_INTERVAL: "5",
+    STABILITY_BACKPRESSURE: "1",
+    STABILITY_RESTART: "0",          # 默认关：受控重启影响可用，需人工显式开启
+    STABILITY_MEMORY_HIGH_MB: "0",   # 0=按工作集预算自动推算
 }
 
 _TTL = 5.0
@@ -329,6 +343,14 @@ def llm_public() -> dict[str, Any]:
             "browser_dispose": get_bool(CAPTURE_BROWSER_DISPOSE, True),
             "heap_trim": get_bool(CAPTURE_HEAP_TRIM, True),
             "evidence_retain_days": get_int(EVIDENCE_RETAIN_DAYS, 30),
+        },
+        "stability": {
+            "enabled": get_bool(STABILITY_ENABLED, True),
+            "budget_ratio": get_float(STABILITY_BUDGET_RATIO, 0.60),
+            "interval_seconds": get_int(STABILITY_INTERVAL, 5),
+            "backpressure": get_bool(STABILITY_BACKPRESSURE, True),
+            "controlled_restart": get_bool(STABILITY_RESTART, False),
+            "memory_high_mb": get_int(STABILITY_MEMORY_HIGH_MB, 0),
         },
         "disclose": disclose_public(),
     }

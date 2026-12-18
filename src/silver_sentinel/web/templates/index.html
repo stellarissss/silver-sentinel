@@ -547,6 +547,29 @@
         </div>
       </div>
 
+      <div class="panel" id="stability-panel">
+        <div class="panel-head"><h2>性能稳态控制</h2><span class="hint" id="stability-state">—</span></div>
+        <p class="note-line">
+          闭环反馈：持续测量进程工作集（RSS + 已换出内存），超过预算就分级降速、回收，
+          临界时由 root 看门狗施加内存背压。目标是工作集有界波动、不再单调增长导致卡死。
+        </p>
+        <div class="form-grid narrow-form">
+          <label>闭环控制</label>
+          <div class="row"><label class="check"><input type="checkbox" id="set-stability-enabled"> 开启（自动调节取证/并发/回收）</label></div>
+          <label>工作集预算</label>
+          <div class="row"><input id="set-stability-ratio" type="number" min="0.3" max="0.9" step="0.05" class="narrow"><span class="inline">× 物理内存（如 0.6 = 1.9G 机约 1.1G）</span></div>
+          <label>采样间隔</label>
+          <div class="row"><input id="set-stability-interval" type="number" min="1" max="60" class="narrow"><span class="inline">秒</span></div>
+          <label>临界背压</label>
+          <div class="row"><label class="check"><input type="checkbox" id="set-stability-bp"> 临界时启用内存背压（throttle，不杀进程）</label></div>
+          <label>受控重启</label>
+          <div class="row"><label class="check"><input type="checkbox" id="set-stability-restart"> 连续临界时重启释放内存（默认关，慎用）</label></div>
+        </div>
+        <div class="row actions">
+          <button class="btn primary" id="btn-stability-save">保存稳态设置</button>
+        </div>
+      </div>
+
       <div class="panel" id="disclose-panel">
         <div class="panel-head">
           <h2>自动举报分发</h2>

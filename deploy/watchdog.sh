@@ -52,9 +52,52 @@ if [ -n "$START_US" ] && [ "$START_US" != "0" ]; then
   fi
 fi
 
+# ---- 0.5 L1 闭环硬执行器（root 权限）：
+# 服务进程以 sentinel 用户运行且 NoNewPrivileges=true，无法自己提权做
+# cgroup MemoryHigh / systemctl restart。应用内控制器（stability.py）把需要
+# root 的动作写成 stability-request.json，由这条 root 看门狗执行并清除。
+REQ_FILE="${REQ_FILE:-$DATA_DIR/stability-request.json}"
+if [ -f "$REQ_FILE" ]; then
+  REQ="$(cat "$REQ_FILE" 2>/dev/null || echo '')"
+  if [ -n "$REQ" ]; then
+    # 背压：设置/释放 MemoryHigh（throttle，不 OOM）。值由应用按预算算好，
+    # 缺省取物理内存 85%。失败不影响其它动作，记录日志即可。
+    BP="$(printf '%s' "$REQ" | "$VENV/bin/python" -c 'import json,sys; d=json.load(sys.stdin); print(d.get("backpressure",""))' 2>/dev/null || echo '')"
+    if [ "$BP" = "True" ] || [ "$BP" = "true" ] || [ "$BP" = "1" ]; then
+      MH="$(printf '%s' "$REQ" | "$VENV/bin/python" -c 'import json,sys; d=json.load(sys.stdin); print(d.get("memory_high_mb",0))' 2>/dev/null || echo 0)"
+      if [ -z "$MH" ] || [ "$MH" = "0" ] || [ "$MH" = "None" ]; then
+        MEM_KB="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
+        MH=$(( MEM_KB * 85 / 100 / 1024 ))
+      fi
+      systemctl set-property "$SERVICE" "MemoryHigh=${MH}M" >/dev/null 2>&1 \
+        && log "L1 背压启用：MemoryHigh=${MH}M" \
+        || log "L1 背压设置失败（保持原状）"
+    elif [ "$BP" = "False" ] || [ "$BP" = "false" ] || [ "$BP" = "0" ]; then
+      systemctl set-property "$SERVICE" MemoryHigh=infinity >/dev/null 2>&1 \
+        && log "L1 背压解除" \
+        || true
+    fi
+    # 受控重启：工作集持续越界，释放 swap。走同一套频率熔断。
+    RST="$(printf '%s' "$REQ" | "$VENV/bin/python" -c 'import json,sys; d=json.load(sys.stdin); print(d.get("restart",False))' 2>/dev/null || echo '')"
+    if [ "$RST" = "True" ] || [ "$RST" = "true" ] || [ "$RST" = "1" ]; then
+      log "L1 请求受控重启（工作集持续越界）"
+      rm -f "$REQ_FILE" 2>/dev/null || true
+      # 重启：交给下面的频率熔断逻辑统一处理，避免绕过 MAX_RESTARTS
+      OUT="L1 controlled restart requested by stability controller"
+      RC=1
+      # 不 exit，继续走第 2 步熔断 + 重启
+    else
+      # 请求已处理，清除（背压状态由应用下次 tick 重写）
+      rm -f "$REQ_FILE" 2>/dev/null || true
+    fi
+  fi
+fi
+
 # ---- 1. 自检。doctor 自己会判断心跳年龄与队列 starvation
-OUT="$("$VENV/bin/silver-sentinel" doctor --max-age "$MAX_AGE" 2>&1)"
-RC=$?
+if [ "${RC:-0}" -eq 0 ]; then
+  OUT="$("$VENV/bin/silver-sentinel" doctor --max-age "$MAX_AGE" 2>&1)"
+  RC=$?
+fi
 if [ $RC -eq 0 ]; then
   stamp true "ok"
   exit 0
