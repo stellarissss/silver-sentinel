@@ -40,16 +40,15 @@ stamp() {
   chmod 0644 "$CHECK_FILE" 2>/dev/null || true
 }
 
-# ---- 0. 重启宽限期：服务刚起不久时心跳还没落盘，别急着重启
-# ActiveEnterTimestampMonotonic 是微秒；取不到就当作老服务，继续往下查。
+# ---- 0. 计算重启宽限期：服务刚起不久时心跳还没落盘，别急着「重启」。
+# 注意：宽限期只拦「重启」这一类动作，绝不拦 L1 内存背压——刚重启后若工作集
+# 立刻又越界（本就如此），正需要背压，早年的 grace-exit 把背压一起跳过了。
 START_US="$(systemctl show -p ActiveEnterTimestampMonotonic --value "$SERVICE" 2>/dev/null || echo "")"
+IN_GRACE=0
 if [ -n "$START_US" ] && [ "$START_US" != "0" ]; then
   NOW_US="$(awk '{printf "%.0f", $1 * 1000000}' /proc/uptime)"
   UP_S=$(( (NOW_US - START_US) / 1000000 ))
-  if [ "$UP_S" -lt 300 ]; then
-    stamp true "grace"
-    exit 0
-  fi
+  [ "$UP_S" -lt 300 ] && IN_GRACE=1
 fi
 
 # ---- 0.5 L1 闭环硬执行器（root 权限）：
@@ -61,7 +60,7 @@ if [ -f "$REQ_FILE" ]; then
   REQ="$(cat "$REQ_FILE" 2>/dev/null || echo '')"
   if [ -n "$REQ" ]; then
     # 背压：设置/释放 MemoryHigh（throttle，不 OOM）。值由应用按预算算好，
-    # 缺省取物理内存 85%。失败不影响其它动作，记录日志即可。
+    # 缺省取物理内存 85%。不受宽限期限制。失败不影响其它动作，记录日志即可。
     BP="$(printf '%s' "$REQ" | "$VENV/bin/python" -c 'import json,sys; d=json.load(sys.stdin); print(d.get("backpressure",""))' 2>/dev/null || echo '')"
     if [ "$BP" = "True" ] || [ "$BP" = "true" ] || [ "$BP" = "1" ]; then
       MH="$(printf '%s' "$REQ" | "$VENV/bin/python" -c 'import json,sys; d=json.load(sys.stdin); print(d.get("memory_high_mb",0))' 2>/dev/null || echo 0)"
@@ -77,20 +76,30 @@ if [ -f "$REQ_FILE" ]; then
         && log "L1 背压解除" \
         || true
     fi
-    # 受控重启：工作集持续越界，释放 swap。走同一套频率熔断。
+    # 受控重启：工作集持续越界，释放 swap。宽限期内忽略（刚重启过）。
     RST="$(printf '%s' "$REQ" | "$VENV/bin/python" -c 'import json,sys; d=json.load(sys.stdin); print(d.get("restart",False))' 2>/dev/null || echo '')"
     if [ "$RST" = "True" ] || [ "$RST" = "true" ] || [ "$RST" = "1" ]; then
-      log "L1 请求受控重启（工作集持续越界）"
-      rm -f "$REQ_FILE" 2>/dev/null || true
-      # 重启：交给下面的频率熔断逻辑统一处理，避免绕过 MAX_RESTARTS
-      OUT="L1 controlled restart requested by stability controller"
-      RC=1
-      # 不 exit，继续走第 2 步熔断 + 重启
+      if [ "$IN_GRACE" -eq 1 ]; then
+        log "L1 受控重启请求被宽限期忽略（服务启动不足 5 分钟）"
+        rm -f "$REQ_FILE" 2>/dev/null || true
+      else
+        log "L1 请求受控重启（工作集持续越界）"
+        rm -f "$REQ_FILE" 2>/dev/null || true
+        # 重启交给下面的频率熔断统一处理，避免绕过 MAX_RESTARTS
+        OUT="L1 controlled restart requested by stability controller"
+        RC=1
+      fi
     else
       # 请求已处理，清除（背压状态由应用下次 tick 重写）
       rm -f "$REQ_FILE" 2>/dev/null || true
     fi
   fi
+fi
+
+# 宽限期内：背压已处理完，跳过基于心跳的重启判定
+if [ "$IN_GRACE" -eq 1 ]; then
+  stamp true "grace"
+  exit 0
 fi
 
 # ---- 1. 自检。doctor 自己会判断心跳年龄与队列 starvation
