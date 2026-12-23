@@ -95,6 +95,7 @@ FAILURE_DEAD = "dead"          # 域名没了 / 端口拒连：永久性，隔�
 FAILURE_BLOCKED = "blocked"    # WAF、证书、空响应：可能是临时封锁，隔天再看
 FAILURE_TRANSIENT = "transient"  # 超时、连接重置：分钟级重试有意义
 FAILURE_STALL = "stall"        # 浏览器卡死到被迫重建线程：重量级，长冷却，禁止分钟级重试
+FAILURE_EXECUTOR_STALL = "executor_stall"  # 执行器自身卡死，不是目标站故障，不得冷藏目标 48h
 
 _DEAD_MARKERS = (
     "ERR_NAME_NOT_RESOLVED",
@@ -159,6 +160,9 @@ def retry_delay(kind: str) -> timedelta:
         # 拉起新 Chromium，反复把 2G 内存推入 swap 颠簸。给它和判死同级的
         # 长冷却（默认 48h），宁可少看几次也不能让它拖垮整机。
         return timedelta(hours=settings.capture_dead_retry_hours)
+    if kind == FAILURE_EXECUTOR_STALL:
+        # 执行器卡死属于本方故障，不能算到目标头上冷藏 48h；短冷却 + 熔断保护。
+        return timedelta(minutes=10)
     if kind == FAILURE_BLOCKED:
         return timedelta(hours=settings.capture_blocked_retry_hours)
     return timedelta(minutes=10)
@@ -176,6 +180,83 @@ _CAPTURE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ss-capture
 # 在 2G 小机上足以把系统推入 swap 颠簸。90s 仍覆盖 45s 沙箱 + 大包下载 + 两张截图，
 # 但把单次卡死危害窗口砍掉 40%。配合 STALL 长冷却，卡死站一天只碰一次。
 _CAPTURE_TIMEOUT = 90
+
+# 主线程死锁止血（GAP-C-01）：重建线程池本身要同步 close() 卡死的 Chromium，
+# 短时间反复重建会把主线程与内存一起拖垮。10 分钟内超过 5 次即熔断取证，
+# 30 分钟后半开放行 1 条试探；试探再卡死则立即重开熔断。
+_POOL_RESET_WINDOW = 600.0
+_POOL_RESET_LIMIT = 5
+_CAPTURE_BREAKER_COOLDOWN = 1800.0
+_POOL_RESET_TIMES: list[float] = []
+_CAPTURE_BREAKER_UNTIL = 0.0
+_CAPTURE_HALF_OPEN = False
+_CAPTURE_BREAKER_LOCK = threading.Lock()
+
+
+def _open_circuit(resets: int, *, half_open_failed: bool = False) -> None:
+    global _CAPTURE_BREAKER_UNTIL
+    _CAPTURE_BREAKER_UNTIL = time.monotonic() + _CAPTURE_BREAKER_COOLDOWN
+    log.error(
+        "取证线程池重建 %d 次/%ds%s，熔断取证 %ds",
+        resets, int(_POOL_RESET_WINDOW), "（半开试探失败）" if half_open_failed else "",
+        int(_CAPTURE_BREAKER_COOLDOWN),
+    )
+    try:
+        emit(
+            "capture.pool_reset_circuit_open",
+            resets=resets,
+            window=int(_POOL_RESET_WINDOW),
+            cooldown=int(_CAPTURE_BREAKER_COOLDOWN),
+            half_open_failed=half_open_failed,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _record_pool_reset() -> None:
+    """记录一次线程池重建；达阈值时熔断取证并发出告警事件。"""
+    global _CAPTURE_HALF_OPEN
+    now = time.monotonic()
+    with _CAPTURE_BREAKER_LOCK:
+        _POOL_RESET_TIMES.append(now)
+        _POOL_RESET_TIMES[:] = [t for t in _POOL_RESET_TIMES if now - t < _POOL_RESET_WINDOW]
+        if _CAPTURE_HALF_OPEN:
+            _CAPTURE_HALF_OPEN = False
+            _open_circuit(1, half_open_failed=True)
+            return
+        if len(_POOL_RESET_TIMES) < _POOL_RESET_LIMIT or _CAPTURE_BREAKER_UNTIL > now:
+            return
+        _open_circuit(len(_POOL_RESET_TIMES))
+
+
+def _circuit_check() -> tuple[bool, str]:
+    """返回（是否拒绝取证，原因）；冷却到期进入半开试探。"""
+    global _CAPTURE_BREAKER_UNTIL, _CAPTURE_HALF_OPEN
+    now = time.monotonic()
+    with _CAPTURE_BREAKER_LOCK:
+        if _CAPTURE_BREAKER_UNTIL > now:
+            return True, f"取证熔断中：{int(_POOL_RESET_WINDOW)}秒内重建{_POOL_RESET_LIMIT}次，等待半开恢复"
+        if _CAPTURE_BREAKER_UNTIL > 0:
+            _CAPTURE_BREAKER_UNTIL = 0.0
+            _POOL_RESET_TIMES.clear()
+            _CAPTURE_HALF_OPEN = True
+            try:
+                emit("capture.pool_reset_half_open")
+            except Exception:  # noqa: BLE001
+                pass
+        return False, ""
+
+
+def _circuit_on_success() -> None:
+    """半开试探正常完成（未触发重建）→ 关闭熔断。"""
+    global _CAPTURE_HALF_OPEN
+    with _CAPTURE_BREAKER_LOCK:
+        if _CAPTURE_HALF_OPEN:
+            _CAPTURE_HALF_OPEN = False
+            try:
+                emit("capture.pool_reset_circuit_closed")
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # ---------------------------------------------------------------- 队列
@@ -438,7 +519,10 @@ def run_batch(limit: int = 2) -> dict[str, Any]:
 
         with session_scope() as s:
             task = s.get(CaptureTask, task_id)
-            kind = "" if ok else classify_failure(error)
+            # 执行器自身卡死优先于文本分型：不能按目标站故障冷藏 48h（GAP-C-02）
+            kind = "" if ok else (
+                FAILURE_EXECUTOR_STALL if result.get("executor_stall") else classify_failure(error)
+            )
             retry_at = None
             if task is not None:
                 attempts = task.attempts or 1
@@ -455,12 +539,13 @@ def run_batch(limit: int = 2) -> dict[str, Any]:
                         for k in ("evidence", "apk", "changes", "egress", "status")
                         if result.get(k) is not None
                     }
-                elif kind in (FAILURE_DEAD, FAILURE_BLOCKED, FAILURE_STALL):
+                elif kind in (FAILURE_DEAD, FAILURE_BLOCKED, FAILURE_STALL, FAILURE_EXECUTOR_STALL):
                     # 永久性失败不做分钟级重试：十分钟后再拉起一次 Chromium
                     # 只会得到同一句 ERR_NAME_NOT_RESOLVED，纯烧配额。
                     # STALL（浏览器卡死）尤其如此——每次重试都要重建线程、拉起
                     # 新浏览器，是内存颠簸的直接触发源。直接落 failed，冷却期
-                    # 由 asset.capture_retry_at 控制。
+                    # 由 asset.capture_retry_at 控制；executor_stall 属本方故障，
+                    # retry_delay 只给 10 分钟并受熔断保护，不冷藏目标 48h。
                     task.state = "failed"
                     task.finished_at = utcnow()
                     task.error = f"[{kind}] {error}"[:500]
@@ -709,6 +794,9 @@ def capture_asset(asset_id: int) -> dict[str, Any]:
     # 彻底切断「失败 → os._exit → Restart=always → 再失败」的死循环烧 CPU。
     if _browser_hard_down():
         return {"ok": False, "reason": _BROWSER_DOWN_REASON}
+    blocked, circuit_reason = _circuit_check()
+    if blocked:
+        return {"ok": False, "busy": True, "reason": circuit_reason}
     try:
         future = _CAPTURE_POOL.submit(_capture_asset_locked, asset_id)
     except RuntimeError:  # 线程池已关闭（进程在退）
@@ -721,7 +809,10 @@ def capture_asset(asset_id: int) -> dict[str, Any]:
         # 「取证断断续续」有一半是这么来的。
         _reset_capture_pool()
         log.warning("取证超时 %ss，已重建取证线程 asset=%s", _CAPTURE_TIMEOUT, asset_id)
-        return {"ok": False, "busy": True, "reason": "取证超时，已重建执行线程"}
+        return {
+            "ok": False, "busy": True, "executor_stall": True,
+            "reason": "取证超时，已重建执行线程",
+        }
     except Exception as exc:  # noqa: BLE001 线程里的异常不该变成 500
         log.exception("取证线程异常 asset=%s", asset_id)
         # 异常路径同样要回收：不能只照顾正常返回，否则一次异常就把浏览器
@@ -743,6 +834,7 @@ def capture_asset(asset_id: int) -> dict[str, Any]:
             # 用完不关、堆不归还——正是「跑一阵内存只涨不跌」的来源。
             # 放在这一层统一兜底，run_batch 里那段重复释放随之移除。
             release_browser_resources()
+        _circuit_on_success()
         return result
 
 
@@ -848,11 +940,17 @@ def _reset_capture_pool() -> None:
     except Exception:  # noqa: BLE001 清理失败不该挡住重建
         log.debug("重建取证线程时关闭浏览器失败", exc_info=True)
     old = _CAPTURE_POOL
+    before = sum(1 for t in threading.enumerate() if t.name.startswith("ss-capture"))
     _CAPTURE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ss-capture")
     try:
+        # 卡死的 Playwright 线程不可强杀，也不能 join()（会永久钉住主线程）；
+        # 只做有界观测，真实回收依赖后续子进程隔离（Wave 2 ARC-02）。
         old.shutdown(wait=False, cancel_futures=True)
     except Exception:  # noqa: BLE001
         pass
+    after = sum(1 for t in threading.enumerate() if t.name.startswith("ss-capture"))
+    log.debug("取证线程重建观测：存活 %s → %s", before, after)
+    _record_pool_reset()
 
 
 def _fast_dead(host: str) -> str:

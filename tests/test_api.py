@@ -69,7 +69,9 @@ def test_asset_detail_and_report_flow(fresh_db):
 
         stats = c.get("/api/stats").json()
         assert stats["total_assets"] >= 1
-        assert stats["reports"] >= 1
+        # 旧接口只生成举报材料（ReportDraft），未发送，不计入 reports KPI
+        # （GAP-A-03：reports 统计 ReportWorkDraft 的 sent/reported）。
+        assert report["id"] >= 1
 
 
 def test_assets_listing_and_filter(fresh_db):

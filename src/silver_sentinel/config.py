@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_WORKER_CONCURRENCY = 8
 
 
 def _load_dotenv(path: Path) -> None:
@@ -309,7 +310,7 @@ class Settings:
     # 每轮监控的预算：最多重扫多少目标，防止一轮跑几小时
     monitor_batch_size: int = 40
     # 全局并发（采集器是 IO 密集，但目标站点要温柔）
-    worker_concurrency: int = 8
+    worker_concurrency: int = DEFAULT_WORKER_CONCURRENCY
     # 发现任务与监控任务是否在 API 进程内跑
     scheduler_in_process: bool = True
 
@@ -614,6 +615,7 @@ class Settings:
                     else ("blocked" if egress["effective"] == "off" else "direct-degraded")
                 )
             ),
+            "egress_notice": egress.get("abandon_notice", ""),
             "llm": "ready" if llm_cfg["ready"] else "off",
             "llm_model": llm_cfg.get("model", ""),
             # 举报是「服务端备料 + 浏览器代填」，本机随时可生成材料；

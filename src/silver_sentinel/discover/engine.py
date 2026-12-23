@@ -145,11 +145,17 @@ STRONG_HINT = 0.50           # 达到这个发现强度就先保护、再取证�
 PIVOT_HIT_SCORE = 0.70       # 同证书扩散的发现权重：证据强度略低于同 IP（证书可共享但更难伪造）
 
 
+# 发现源健康面板的固定 8 源（RD-05）：每源做实贡献计数、最后成功与失败原因，
+# 不再用聚合的 seen/matched 掩盖「哪个源在跑、哪个源静默停了」。
+SOURCE_NAMES = ("ct", "dnsprobe", "harvest", "pivot", "burst", "morph", "keywords", "ippool")
+
+
 @dataclass
 class DiscoverStats:
     seen: int = 0
     matched: int = 0
     queued: int = 0
+    domain_admitted: int = 0  # 与 matched/duplicated 同源的 CT/DNS 主路径实际入池数
     duplicated: int = 0
     whitelisted: int = 0
     cold: int = 0
@@ -177,6 +183,7 @@ class DiscoverStats:
             "seen": self.seen,
             "matched": self.matched,
             "queued": self.queued,
+            "domain_admitted": self.domain_admitted,
             "duplicated": self.duplicated,
             "whitelisted": self.whitelisted,
             "cold": self.cold,
@@ -257,6 +264,34 @@ class DiscoveryEngine:
         self._burst = BurstDetector()
         self._burst_day = ""
         self._burst_today = 0
+        self._source_health: dict[str, dict[str, Any]] = {
+            name: {
+                "enabled": True,
+                "contributions": 0,
+                "last_success": "",
+                "last_error": "",
+                "failures": 0,
+            }
+            for name in SOURCE_NAMES
+        }
+        self._source_health_lock = threading.Lock()
+
+    def _source_ok(self, name: str, count: int = 1) -> None:
+        with self._source_health_lock:
+            h = self._source_health[name]
+            h["contributions"] += max(0, count)
+            h["last_success"] = utcnow().isoformat()
+            h["last_error"] = ""
+
+    def _source_fail(self, name: str, error: str) -> None:
+        with self._source_health_lock:
+            h = self._source_health[name]
+            h["failures"] += 1
+            h["last_error"] = str(error)[:200]
+
+    def _source_status(self) -> dict[str, dict[str, Any]]:
+        with self._source_health_lock:
+            return {name: dict(self._source_health[name]) for name in SOURCE_NAMES}
 
     # ------------------------------------------------------------ 生命周期
     def start(self) -> None:
@@ -360,9 +395,13 @@ class DiscoveryEngine:
                 spare = [u for u in candidates if u.rstrip("/") not in used]
                 if not spare:
                     log.warning("CT 日志 %s 已冻结，但找不到替换日志", dead.url)
+                    self._source_fail("ct", f"follower 冻结且无替换：{dead.url}")
+                    emit("discover.follower_frozen", url=dead.url, replaced="")
                     continue
                 used.add(spare[0].rstrip("/"))
                 log.warning("CT 日志 %s 已冻结，改跟 %s", dead.url, spare[0])
+                self._source_fail("ct", f"follower 冻结 {dead.url}，已改跟 {spare[0]}")
+                emit("discover.follower_frozen", url=dead.url, replaced=spare[0])
                 self._spawn_follower(spare[0])
 
     def stop(self) -> None:
@@ -415,10 +454,12 @@ class DiscoveryEngine:
                 )
             except Exception as exc:  # noqa: BLE001
                 log.debug("CT 轮询异常 %s：%s", follower.url, exc)
+                self._source_fail("ct", exc)
             elapsed = time.monotonic() - started
             self._stop.wait(max(2.0, settings.ct_poll_interval - elapsed))
 
     def _on_ct_batch(self, observations: list[CertObservation]) -> None:
+        self._source_ok("ct", len(observations))
         for obs in observations:
             self.stats.seen += 1
             # 先看证书本身：批量签发的判据不需要域名命中任何词。
@@ -456,12 +497,13 @@ class DiscoveryEngine:
                 self.stats.cold += 1
                 continue
             self.stats.matched += 1
+            self._source_ok("keywords", 1)
             if not self.deduper.add(domain):
                 self.stats.duplicated += 1
                 continue
             obs_host = host
             with self._pending_lock:
-                self.pending.append((obs, "domain", domain, result.score, result.terms, obs_host))
+                self.pending.append((obs, "domain", domain, result.score, result.terms, obs_host, True))
 
             # 同一张证书上的其他注册域：这是团伙级关联，内容词库看不到也能捞到
             if result.score >= CERT_SIBLING_MIN_SCORE and any(
@@ -533,7 +575,7 @@ class DiscoveryEngine:
                 # 证据），但流水要记自己的域名，别都指向证书主域。
                 row_obs = replace(base_obs, domain=root, all_domains=[root])
                 self.pending.append(
-                    (row_obs, "domain", root, BULK_SCAN_HINT, ["bulk_cert_scan"], root)
+                    (row_obs, "domain", root, BULK_SCAN_HINT, ["bulk_cert_scan"], root, False)
                 )
                 added += 1
         if added:
@@ -596,7 +638,7 @@ class DiscoveryEngine:
                 # 误判成「同证书团伙」。每条流水改记自己的域名，指纹留空。
                 row_obs = replace(base_obs, domain=root, all_domains=[root], fingerprint="")
                 self.pending.append(
-                    (row_obs, "domain", root, BURST_SCORE_HINT, ["burst_cert"], root)
+                    (row_obs, "domain", root, BURST_SCORE_HINT, ["burst_cert"], root, False)
                 )
                 added += 1
         if added:
@@ -604,6 +646,7 @@ class DiscoveryEngine:
             self.stats.burst_batches += 1
             self.stats.burst_adopted += added
             log.info("单域名证书站群：%s 触发一批，采纳 %d 个候选", obs.domain, added)
+            self._source_ok("burst", added)
         return added
 
     def _spread_cert_siblings(self, obs: CertObservation, origin: str) -> None:
@@ -656,7 +699,7 @@ class DiscoveryEngine:
                 if not self.deduper.add("san:" + root):
                     continue
                 self.pending.append(
-                    (sib_obs, "domain", root, hint, ["bulk_cert" if bulk else "cert_sibling"], root)
+                    (sib_obs, "domain", root, hint, ["bulk_cert" if bulk else "cert_sibling"], root, False)
                 )
                 added += 1
         if added:
@@ -734,14 +777,16 @@ class DiscoveryEngine:
                     with self._pending_lock:
                         self.pending.append(
                             (obs, "domain", domain, score,
-                             match.terms or [origin_map.get(domain, "")], domain)
+                             match.terms or [origin_map.get(domain, "")], domain, True)
                         )
+                self._source_ok("dnsprobe", len(found))
                 log.info(
                     "DNS 探测：%d 个候选，%d 个已注册（累计存在 %d）",
                     len(batch), len(found), self._dns.stats["exists"],
                 )
             except Exception as exc:  # noqa: BLE001
                 log.warning("DNS 探测异常：%s", exc)
+                self._source_fail("dnsprobe", exc)
             self._stop.wait(45)
 
     # ------------------------------------------------------------ 落库
@@ -765,6 +810,9 @@ class DiscoveryEngine:
             )
         except Exception as exc:  # noqa: BLE001 配置坏了不能让发现层起不来
             log.warning("外部线索源初始化失败：%s", exc)
+            with self._source_health_lock:
+                self._source_health["harvest"]["enabled"] = False
+            self._source_fail("harvest", exc)
             return
         if self._stop.wait(90):
             return
@@ -773,6 +821,7 @@ class DiscoveryEngine:
                 self._harvest_once()
             except Exception as exc:  # noqa: BLE001 一轮失败不杀线程
                 log.warning("外部线索轮询异常：%s", exc, exc_info=True)
+                self._source_fail("harvest", exc)
             if self._stop.wait(max(300, settings.harvest_interval_seconds)):
                 return
 
@@ -801,7 +850,7 @@ class DiscoveryEngine:
                     self.stats.duplicated += 1
                     continue
                 self.pending.append(
-                    (hit.observation(), "domain", host, hit.score, [hit.query], host)
+                    (hit.observation(), "domain", host, hit.score, [hit.query], host, False)
                 )
                 queued += 1
 
@@ -813,6 +862,7 @@ class DiscoveryEngine:
             stats=self._harvester.as_dict(),
         )
         log.info("外部线索：%d 条命中，%d 条入池", len(hits), queued)
+        self._source_ok("harvest", queued)
         return queued
 
     # ------------------------------------------------------------ 形态预筛
@@ -845,6 +895,7 @@ class DiscoveryEngine:
                 self._shape_once()
             except Exception as exc:  # noqa: BLE001 一轮失败不杀线程
                 log.warning("形态预筛异常：%s", exc)
+                self._source_fail("morph", exc)
             if self._stop.wait(SHAPE_INTERVAL):
                 return
 
@@ -874,6 +925,7 @@ class DiscoveryEngine:
         if hits:
             log.info("形态预筛：%d/%d 命中已知涉老 IP", hits, len(hosts))
             emit("discover.ip_hit", hosts=len(hosts), hits=hits, pool=len(self._ippool))
+        self._source_ok("morph", hits)
         return hits
 
     def _enqueue_ip_hit(self, host: str, ip: str, siblings: list[str]) -> None:
@@ -911,7 +963,7 @@ class DiscoveryEngine:
             note=note,
         )
         with self._pending_lock:
-            self.pending.append((obs, "domain", host, score, [source], host))
+            self.pending.append((obs, "domain", host, score, [source], host, False))
         return True
 
     def _ippool_loop(self) -> None:
@@ -927,6 +979,8 @@ class DiscoveryEngine:
                 self._pivot_once()
             except Exception as exc:  # noqa: BLE001
                 log.warning("IP 池／同源扩散失败：%s", exc)
+                self._source_fail("ippool", exc)
+                self._source_fail("pivot", exc)
             if self._stop.wait(IP_POOL_INTERVAL):
                 return
 
@@ -989,6 +1043,7 @@ class DiscoveryEngine:
                 emit("discover.pivot", origin=value, hits=len(hits), queued=kept)
                 log.info("同源扩散：%s 带出 %d 个域名（共命中 %d）", value, kept, len(hits))
         self.stats.pivot_hits += added
+        self._source_ok("pivot", added)
         return added
 
     def _rebuild_ippool(self) -> int:
@@ -1030,6 +1085,7 @@ class DiscoveryEngine:
             log.info("IP 池更新：%d 个新 IP，池内 %d 条", added, len(self._ippool))
             emit("discover.ippool", added=added, size=len(self._ippool))
         self.stats.ip_pool = len(self._ippool)
+        self._source_ok("ippool", added)
         return added
 
     def _flush_loop(self) -> None:
@@ -1120,7 +1176,11 @@ class DiscoveryEngine:
         for obs, *_rest in rows:
             if obs is not None and obs.fingerprint:
                 fp_counts[obs.fingerprint] = fp_counts.get(obs.fingerprint, 0) + 1
-        for obs, kind, value, score, terms, host in rows:
+        for row in rows:
+            obs, kind, value, score, terms, host = row[:6]
+            # 第 7 位标记是否经过 matched/duplicated 同源的快筛路径；
+            # 只有这条链上的新增资产才能计入漏斗 admitted，避免多源入池污染口径。
+            fast_screen = bool(row[6]) if len(row) > 6 else False
             normalized = value
             existing = session.scalar(
                 select(Asset.id).where(Asset.kind == kind, Asset.normalized == normalized)
@@ -1279,6 +1339,8 @@ class DiscoveryEngine:
                 }
             )
             created += 1
+            if fast_screen:
+                self.stats.domain_admitted += 1
 
             # 词库命中统计：用来淘汰永远误报的词
             for term in terms[:6]:
@@ -1368,7 +1430,7 @@ class DiscoveryEngine:
                     # 这里此前只 append 5 个，导致整批 ValueError 被 _flush 当成
                     # 非 locked 错误直接丢弃——search-history 发现的线索一条都
                     # 落不了库，API 还返回 queued>0 的假成功。补上 host=domain。
-                    self.pending.append((obs, "domain", domain, match.score, match.terms, domain))
+                    self.pending.append((obs, "domain", domain, match.score, match.terms, domain, False))
                 total += 1
             time.sleep(2)
         self._flush(force=True)
@@ -1380,12 +1442,13 @@ class DiscoveryEngine:
         return {
             "running": self._running,
             "stats": self.stats.as_dict(),
+            "sources": self._source_status(),
             "keyword_library": self.lib.stats(),
             "followers": [f.status() for f in followers],
             "followers_total_lag": sum(
                 (f.status().get("lag") or 0) for f in followers if not getattr(f, "retired", False)
             ),
-            "followers_frozen": sum(1 for f in followers if f.frozen),
+            "followers_frozen": sum(1 for f in followers if f.frozen and not getattr(f, "retired", False)),
             "stream": self._stream.status() if self._stream else None,
             "dns": self._dns.stats if self._dns else None,
             "seeds": self._seeds.stats() if self._seeds else None,

@@ -274,7 +274,10 @@ class BurstDetector:
         self.stats["candidates"] += 1
         if not adoptable or len(bucket) < min_size:
             return []
-        if now - self._fired.get(key, 0.0) < self.cooldown:
+        # 从未触发过的桶，其上次触发时刻视为 -inf（冷却早已结束），而不是
+        # 绝对时间 0.0——后者与 time.monotonic() 开机时基混用，会在开机不足
+        # cooldown 秒时把首次触发误判为冷却中（沙箱/容器里必然踩到）。
+        if now - self._fired.get(key, float("-inf")) < self.cooldown:
             return []
         picked = sorted(bucket.items(), key=lambda kv: -kv[1])[:max(1, limit)]
         for domain, _ in picked:

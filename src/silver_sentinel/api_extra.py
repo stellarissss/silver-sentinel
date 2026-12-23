@@ -402,13 +402,19 @@ def ops_status() -> dict[str, Any]:
     from .db import db_stats
     from .enrich.icp import get_icp
 
+    eng_status = eng.status()
     return {
         "version": __version__,
         "capabilities": settings.capability_report(),
         "icp": get_icp().status(),
         # 运维页只显示相对标识：绝对路径属于基础设施信息，不该出现在界面/截图里
         "data_dir": "data/",
-        "discover": {"running": eng.status()["running"], "stats": eng.status()["stats"]},
+        "discover": {
+            "running": eng_status["running"],
+            "stats": eng_status["stats"],
+            "sources": eng_status["sources"],
+            "followers_frozen": eng_status["followers_frozen"],
+        },
         "scheduler": sched.status(),
         "graph": graph_info,
         "sandbox": {"web": get_web_sandbox().status(), "apk": get_apk_sandbox().status()},
@@ -1273,15 +1279,21 @@ def funnel() -> dict[str, Any]:
     seen = live.get("seen", 0) or 0
     matched = live.get("matched", 0) or 0
     duplicated = live.get("duplicated", 0) or 0
-    queued = live.get("queued", 0) or 0
     cold = live.get("cold", 0) or 0
 
+    # cold 与 matched 是互斥分支（engine.py:444-458），不得在 screened 里重复扣减；
+    # admitted 必须取与 matched/duplicated 同源的主路径入池数，
+    # 不能拿汇总了 burst/harvest 等多源的 queued 冒充，否则会出现入池 > 去重。
+    deduped = max(0, matched - duplicated)
+    screened = deduped
+    domain_admitted = live.get("domain_admitted")
+    admitted = screened if domain_admitted is None else min(screened, max(0, domain_admitted))
     steps = [
         {"key": "seen", "label": "已解析证书", "value": seen},
         {"key": "matched", "label": "命中词根", "value": matched},
-        {"key": "deduped", "label": "去重后", "value": max(0, matched - duplicated)},
-        {"key": "screened", "label": "通过快筛", "value": max(0, matched - duplicated - cold)},
-        {"key": "admitted", "label": "实际入池", "value": queued},
+        {"key": "deduped", "label": "去重后", "value": deduped},
+        {"key": "screened", "label": "通过快筛", "value": screened},
+        {"key": "admitted", "label": "主路径入池", "value": admitted},
     ]
     for i, step in enumerate(steps):
         prev = steps[i - 1]["value"] if i else step["value"]
@@ -1289,6 +1301,7 @@ def funnel() -> dict[str, Any]:
 
     return {
         "steps": steps,
+        "cold_filtered": cold,  # 冷存在快筛前扣减，不参与 matched 之后递减
         "coverage": {
             "active": active,
             "captured": captured,

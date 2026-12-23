@@ -968,7 +968,7 @@ const CAP_ORDER = ["network", "ct_stream", "icp", "graph", "sandbox_web", "sandb
   "egress", "replica", "vault", "llm", "report"];
 
 const CAP_TEXT = {
-  "direct-degraded": "直连（未隔离）",
+  "direct-degraded": "直连（已放弃隔离）",
   blocked: "被关闭",
   off: "未启用",
   "static-only": "仅静态解析",
@@ -995,6 +995,9 @@ function renderCapabilities(caps) {
     if (key === "llm" && raw === "ready" && caps.llm_model) text = `就绪 · ${caps.llm_model}`;
     if (key === "sandbox_web" && caps.sandbox_web_blocked_by) {
       text += `（${CAP_TEXT[caps.sandbox_web_blocked_by] || caps.sandbox_web_blocked_by}）`;
+    }
+    if (key === "egress" && caps.egress_notice) {
+      text += ` · ${caps.egress_notice}`;
     }
     if (raw === true) text = "可用";
     return `<div class="cap">

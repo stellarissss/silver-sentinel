@@ -11,11 +11,8 @@
 
 from __future__ import annotations
 
-import pytest
-
 from silver_sentinel.stability import (
     EXIT_CRITICAL,
-    EXIT_PRESSURE,
     EXIT_WATCH,
     PSI_FULL_WARN,
     STATE_CRITICAL,
@@ -179,6 +176,7 @@ def test_controller_history_bounded():
 def test_hard_action_request_file_merge_and_atomic(tmp_path, monkeypatch):
     """应用内无法提权，硬动作以请求文件交给 root 看门狗；验证写入与合并。"""
     import json
+
     from silver_sentinel import stability_runtime as sr
     from silver_sentinel.config import settings
 
@@ -207,3 +205,57 @@ def test_request_capture_cap_isolation(monkeypatch):
     assert sr._set_capture_cap(0) == "cap=0"
     assert sr.capture_cap() == 0
     sr._set_capture_cap(None)
+
+
+# ---------------------------------------------------------------- 背压恢复（GAP-F-01）
+def test_workers_restore_after_backpressure(monkeypatch):
+    """进入背压前保存原值，回落 NORMAL 时还原，而非永久锁死 1。"""
+    from silver_sentinel import stability_runtime as sr
+    from silver_sentinel.config import settings
+
+    monkeypatch.setattr(sr, "_saved_workers", None)
+    monkeypatch.setattr(settings, "worker_concurrency", 6)
+    assert sr._set_workers(1) == "workers=1"
+    assert settings.worker_concurrency == 1
+    # 持续处于背压时不得把已压低的值当原值覆盖
+    assert sr._set_workers(1) == "workers=1"
+    result = sr._set_workers(None)
+    assert settings.worker_concurrency == 6
+    assert "restored" in result
+
+
+def test_workers_restore_legacy_stuck_at_one(monkeypatch):
+    """进程重启后无本次备份但并发仍锁死 1：还原到配置默认，不覆盖手动设定。"""
+    from silver_sentinel import stability_runtime as sr
+    from silver_sentinel.config import settings
+
+    monkeypatch.setattr(sr, "_saved_workers", None)
+    monkeypatch.setattr(settings, "worker_concurrency", 1)
+    monkeypatch.delenv("SILVER_WORKERS", raising=False)
+    sr._set_workers(None)
+    assert settings.worker_concurrency == 8
+    # 若运维显式设了 SILVER_WORKERS=3，则还原到 3 而非 8
+    monkeypatch.setenv("SILVER_WORKERS", "3")
+    monkeypatch.setattr(settings, "worker_concurrency", 1)
+    sr._set_workers(None)
+    assert settings.worker_concurrency == 3
+
+
+def test_controller_pressure_to_normal_roundtrip_restores_workers(monkeypatch):
+    """完整闭环：PRESSURE 压到 1 → NORMAL 还原，3 次往返不累积漂移。"""
+    from silver_sentinel import stability_runtime as sr
+    from silver_sentinel.config import settings
+
+    monkeypatch.setattr(sr, "_saved_workers", None)
+    monkeypatch.setattr(settings, "worker_concurrency", 6)
+    c = sr.bind_controller(Controller())
+    for _ in range(3):
+        d = c.tick(s(rss=850, budget=1000))  # ratio=0.85 → PRESSURE
+        assert d.state == STATE_PRESSURE
+        assert settings.worker_concurrency == 1
+        d = c.tick(s(rss=300, budget=1000))  # PRESSURE → WATCH（滞回），并发已解除压制
+        assert d.state == STATE_WATCH
+        assert settings.worker_concurrency == 6
+        d = c.tick(s(rss=300, budget=1000))  # WATCH → NORMAL
+        assert d.state == STATE_NORMAL
+        assert settings.worker_concurrency == 6

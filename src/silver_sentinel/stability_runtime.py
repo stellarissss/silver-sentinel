@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,10 @@ log = logging.getLogger("silver.stability")
 
 # capture_budget() 读取的全局配额上限。None=不额外限制。
 _capture_cap: int | None = None
-_capture_cap_lock = __import__("threading").Lock()
+_capture_cap_lock = threading.Lock()
+# 进入背压前的并发原值：回落 NORMAL 时还原，避免吞吐永久锁死在 1/8（GAP-F-01）。
+_saved_workers: int | None = None
+_workers_lock = threading.Lock()
 
 
 def capture_cap() -> int | None:
@@ -42,17 +46,51 @@ def _set_capture_cap(cap: int | None) -> str:
     return f"cap={cap}"
 
 
+def _default_workers() -> int:
+    """配置声明的并发默认值；优先尊重运维显式设置的 SILVER_WORKERS。"""
+    from .config import DEFAULT_WORKER_CONCURRENCY
+
+    raw = os.environ.get("SILVER_WORKERS")
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return max(1, int(DEFAULT_WORKER_CONCURRENCY))
+
+
 def _set_workers(limit: int | None) -> str:
-    """把发现/采集线程池并发压到 limit。通过运行时设置影响下次批次。"""
-    if limit is None:
-        # 恢复到配置默认
-        return "workers=default(no-change)"
+    """把发现/采集线程池并发压到 limit；压力解除时还原进入前的值。
+
+    只保存第一次进入限流前的原值，避免连续 PRESSURE tick 把已压低的 1 当原值。
+    进程重启后无备份但并发仍锁死在 1 时，还原到配置默认值（历史背压自愈）。
+    """
+    global _saved_workers
     from .config import settings
 
-    old = settings.worker_concurrency
-    settings.worker_concurrency = max(1, min(old, limit))
-    log.info("线程池并发：%s → %s", old, settings.worker_concurrency)
-    return f"workers={settings.worker_concurrency}"
+    with _workers_lock:
+        if limit is None:
+            if _saved_workers is not None:
+                target, reason = _saved_workers, "restored"
+                _saved_workers = None
+            elif settings.worker_concurrency <= 1:
+                target, reason = _default_workers(), "restored-default"
+            else:
+                return "workers=default(no-change)"
+            old = settings.worker_concurrency
+            if old != target:
+                settings.worker_concurrency = target
+                log.info("线程池并发：%s → %s（%s）", old, target, reason)
+            return f"workers={settings.worker_concurrency}({reason})"
+
+        old = settings.worker_concurrency
+        if _saved_workers is None and old > 1:
+            _saved_workers = old
+        target = max(1, min(old, limit))
+        if old != target:
+            settings.worker_concurrency = target
+            log.info("线程池并发：%s → %s", old, target)
+        return f"workers={settings.worker_concurrency}"
 
 
 def _trim(aggressive: bool) -> str:

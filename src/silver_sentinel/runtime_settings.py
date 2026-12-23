@@ -234,13 +234,22 @@ def egress_config() -> dict[str, Any]:
     mode = raw_mode
     # auto 的语义就是「有代理走代理，没有就本机直连」——这是用户拍板的降级路径
     effective = ("proxy" if proxy_list else "direct") if mode == "auto" else mode
+    isolated = effective == "proxy" and bool(proxy_list)
+    # 主理人已拍板放弃出站隔离（D-05）：保留 require_proxy 表达策略要求，
+    # 但必须显性自陈「已放弃隔离、直连取证」，不能默默直连伪装成隔离。
+    abandoned = not isolated and effective == "direct" and bool(settings.opsec_require_proxy_for_sandbox)
     return {
         "mode": mode,
         "configured": configured,
         "proxies": proxy_list,
         "effective": effective,
-        "isolated": effective == "proxy" and bool(proxy_list),
+        "isolated": isolated,
         "require_proxy": settings.opsec_require_proxy_for_sandbox,
+        "isolation_abandoned": abandoned,
+        "abandon_notice": (
+            "已放弃出站隔离：策略要求走代理，当前为直连取证，取证人 IP 不对抗方隐藏"
+            if abandoned else ""
+        ),
     }
 
 
@@ -299,7 +308,6 @@ def llm_public() -> dict[str, Any]:
     """给前端看的版本：密钥掩码，代理掩码。"""
     cfg = llm_config()
     eg = egress_config()
-    from .config import settings
 
     return {
         "llm": {
@@ -330,7 +338,9 @@ def llm_public() -> dict[str, Any]:
             "isolated": eg["isolated"],
             "proxies_masked": [mask(p) for p in eg["proxies"]],
             "proxy_count": len(eg["proxies"]),
-            "require_proxy": settings.opsec_require_proxy_for_sandbox,
+            "require_proxy": eg["require_proxy"],
+            "isolation_abandoned": eg["isolation_abandoned"],
+            "abandon_notice": eg["abandon_notice"],
         },
         "capture": {
             "apk_max_mb": get_int(CAPTURE_APK_MAX_MB, 50),

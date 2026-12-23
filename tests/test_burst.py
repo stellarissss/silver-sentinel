@@ -327,6 +327,26 @@ def test_family_cooldown_accumulates_instead_of_dropping():
     assert {d for d, _ in hit} >= set(later)
 
 
+def test_first_burst_fires_when_monotonic_below_cooldown(monkeypatch):
+    """回归：单调时钟读数小于 cooldown 时，首次触发不得被误判为冷却中。
+
+    旧实现 `_fired.get(key, 0.0)` 用 0.0 作「从未触发」哨兵；沙箱开机不足
+    cooldown 秒时 `now=monotonic()<cooldown`，`now - 0.0 < cooldown` 成立，
+    首个批次被吞，整组族聚合用例集体失败。把时钟钉死在小值即可确定性复现，
+    与沙箱实际开机时长无关。
+    """
+    monkeypatch.setattr("silver_sentinel.discover.burst.time.monotonic", lambda: 12.0)
+    det = BurstDetector()  # 默认 cooldown=600 > 12
+    names = _FAMILIES["yl|com"][:FAMILY_MIN_SIZE]
+    fired: list[tuple[str, float]] = []
+    for d in names:
+        hit = det.observe(_obs(d))
+        if hit:
+            fired = hit
+    assert fired, "monotonic=12 < cooldown=600 时首次触发不应被误吞"
+    assert det.stats["bursts"] == 1
+
+
 def test_seen_domains_not_readopted():
     """CT 补历史 / 游标回退重放同一批：域名级去重挡住，不再占桶。"""
     det = BurstDetector()

@@ -26,7 +26,17 @@ from .db import get_evidence_counts, init_db, session_scope, verify_chain
 from .domain import CATEGORY_LABELS, VERDICT_LABELS, utcnow
 from .grouping import OFFLINE_CAPTURE_STATES, OFFLINE_MEMBER_CAP
 from .intake import scan
-from .models import TIER_LABELS, Asset, Campaign, Evidence, ReportDraft, ScanRun, SignalRow, WatchTarget
+from .models import (
+    TIER_LABELS,
+    Asset,
+    Campaign,
+    Evidence,
+    ReportWorkDraft,
+    ScanRun,
+    SignalRow,
+    VerificationRecord,
+    WatchTarget,
+)
 from .respond import CHANNELS, advise, build, export_bundle
 from .scoring.engine import load_ruleset
 
@@ -558,7 +568,19 @@ def stats() -> dict[str, Any]:
         )
 
         campaigns = session.scalar(select(func.count(Campaign.id))) or 0
-        reports = session.scalar(select(func.count(ReportDraft.id))) or 0
+        # reports 统计当前工作台真实表 ReportWorkDraft 的已发送/已举报草稿；
+        # 旧 ReportDraft 仅由废弃的 respond.py 写入，永久为 0，不再作为 KPI。
+        reports = session.scalar(
+            select(func.count(ReportWorkDraft.id)).where(
+                ReportWorkDraft.state.in_(("sent", "reported"))
+            )
+        ) or 0
+        # 回流的核验记录单独计数，不与已发送草稿混加（同一案件可能两边都有）。
+        verified = session.scalar(
+            select(func.count(VerificationRecord.id)).where(
+                VerificationRecord.checked_at.is_not(None)
+            )
+        ) or 0
 
         now = utcnow()
         new_24h = session.scalar(
@@ -644,6 +666,7 @@ def stats() -> dict[str, Any]:
             "by_category": {CATEGORY_LABELS.get(k, k): v for k, v in by_category.items()},
             "campaigns": campaigns,
             "reports": reports,
+            "verified": verified,
             "recent_7d": new_7d,
             "new_24h": new_24h,
             "new_7d": new_7d,
