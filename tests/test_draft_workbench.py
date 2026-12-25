@@ -16,20 +16,16 @@ import json
 
 import pytest
 
-from silver_sentinel.config import settings
 from silver_sentinel.db import session_scope
 from silver_sentinel.evidence import append
 from silver_sentinel.models import (
-    Asset,
     DRAFT_DRAFT,
-    DRAFT_READY,
-    DRAFT_REJECTED,
     DRAFT_SENT,
     GROUP_DOMESTIC,
     GROUP_INTEL,
     GROUP_SEMI,
+    Asset,
     ReportWorkDraft,
-    ReviewItem,
 )
 from silver_sentinel.report import drafts, reflow, review
 
@@ -44,7 +40,8 @@ def asset(fresh_db):
             score=88.0, verdict="malicious", tier="watch",
             meta={"domain": "fake-subsidy.example.cn", "title": "国家养老补贴申领中心"},
         )
-        s.add(a); s.flush()
+        s.add(a)
+        s.flush()
         aid = a.id
         append(s, aid, "page_text", "点击申领国家养老补贴，填写银行卡和短信验证码".encode(), extension=".txt")
         return aid

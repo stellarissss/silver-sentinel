@@ -42,6 +42,10 @@ fi
 log()  { printf '\033[2m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*"; }
 die()  { printf '\033[31m  xx\033[0m %s\n' "$*" >&2; exit 1; }
 
+# ---------------------------------------------------------------- 0. 部署前置门禁
+log "执行部署前置门禁（全量：pytest + ruff + py_compile + 三层指标）"
+bash "$ROOT/gates/check_gates.sh" full || die "部署前置门禁失败，已阻断推送"
+
 # ---------------------------------------------------------------- 1. 取 wheel
 WHEEL="$(ls -t "$ROOT"/dist/silver_sentinel-*.whl 2>/dev/null | head -1 || true)"
 if [ -z "$WHEEL" ]; then
@@ -67,8 +71,12 @@ ssh "${SSH_ARGS[@]}" -o ConnectTimeout=12 "$TARGET" "mkdir -p $REMOTE_DIR" \
   || die "SSH 连不上 $TARGET（检查地址、端口、密钥或安全组）"
 
 log "传输安装包"
-tar czf - -C "$ROOT/deploy" install.sh watchdog.sh verify-purpose.sh \
-    -C "$(dirname "$WHEEL")" "$(basename "$WHEEL")" \
+TAR_ARGS=(czf - -C "$ROOT/deploy" install.sh watchdog.sh verify-purpose.sh
+          -C "$(dirname "$WHEEL")" "$(basename "$WHEEL")")
+if [ -d "$ROOT/data/quality" ]; then
+  TAR_ARGS+=(-C "$ROOT/data" quality)
+fi
+tar "${TAR_ARGS[@]}" \
   | ssh "${SSH_ARGS[@]}" "$TARGET" "tar xzf - -C $REMOTE_DIR" \
   || die "传输失败"
 

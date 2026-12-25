@@ -932,6 +932,36 @@ def cmd_brief(args) -> int:
     return 0 if not problems else 1
 
 
+def cmd_quality_gate(args) -> int:
+    from . import quality_gate as qg
+
+    action = args.action
+    if action == "init":
+        rows = qg.load_samples()
+        baseline = qg.init_baseline(rows)
+        print(f"基线已写入 {qg.gate_files().baseline}（标注集 {baseline['samples']} 条）")
+        print(qg.format_report(qg.check(rows)))
+        return 0
+    if action == "check":
+        report = qg.check()
+        print(qg.format_report(report))
+        return 0 if report["ok"] else 1
+    if action == "checklist":
+        path = qg.build_checklist()
+        print(f"待抽检清单已写入 {path}（优先抽检 {len(qg.priority_ids(qg.load_samples()))} 条）")
+        return 0
+    if action == "review-status":
+        print(json.dumps(qg.review_status(), ensure_ascii=False))
+        return 0
+    if action == "record-review":
+        checked = [x.strip() for x in (args.checked or "").split(",") if x.strip()]
+        disagreed = [x.strip() for x in (args.disagreed or "").split(",") if x.strip()]
+        entry = qg.record_review(checked, disagreed)
+        print(json.dumps(entry, ensure_ascii=False))
+        return 0
+    return 2
+
+
 def cmd_eval_production(args) -> int:
     """只读重评。上线前用它看「新规则会动谁」，比种子集上的准确率可信。"""
     from .evalx import main as eval_main
@@ -2057,6 +2087,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default="", help="逐条结果写 JSONL")
     p.add_argument("--json", action="store_true", help="只输出 JSON")
     p.set_defaults(func=cmd_eval_production)
+
+    p = sub.add_parser("quality-gate", help="分层质量门禁：init / check / checklist / review-status / record-review")
+    p.add_argument("action", choices=["init", "check", "checklist", "review-status", "record-review"])
+    p.add_argument("--checked", default="", help="record-review：已人工抽检的 ID，逗号分隔")
+    p.add_argument("--disagreed", default="", help="record-review：与预标注分歧的 ID，逗号分隔")
+    p.set_defaults(func=cmd_quality_gate)
 
     p = sub.add_parser("serve", help="启动 Web 控制台")
     p.add_argument("--host", default="", help="默认取 SILVER_WEB_HOST，未设则 127.0.0.1")

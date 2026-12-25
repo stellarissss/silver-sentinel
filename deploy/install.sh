@@ -194,6 +194,7 @@ mods = [
     "silver_sentinel.runtime_settings",
     "silver_sentinel.report.bundle",
     "silver_sentinel.discover.engine",
+    "silver_sentinel.quality_gate",
     "silver_sentinel.features",
     "silver_sentinel.purpose",
 ]
@@ -201,6 +202,19 @@ for m in mods:
     importlib.import_module(m)
 print(f"  ok {len(mods)} 个核心模块可导入")
 PYEOF
+
+# ---------------------------------------------------------------- 远端轻量质量门禁
+# 标注集/基线/抽检台账随部署同步到数据目录（不入公开仓库），远端只做纯函数校验，
+# 不跑 pytest，避免 1.9G 生产机在部署窗口触发内存压力。
+QUALITY_SRC="$(dirname "$WHEEL")/quality"
+if [ -d "$QUALITY_SRC" ]; then
+  install -d -m 0750 -o "$APP_USER" -g "$APP_USER" "$DATA_DIR/quality"
+  cp -a "$QUALITY_SRC/." "$DATA_DIR/quality/"
+  chown -R "$APP_USER:$APP_USER" "$DATA_DIR/quality"
+  log "远端轻量质量门禁（三层指标/硬红线）..."
+  SILVER_QUALITY_DIR="$DATA_DIR/quality" "$VENV_DIR/bin/python" -m silver_sentinel.cli quality-gate check \
+    || die "远端质量门禁失败，拒绝部署"
+fi
 
 # ---------------------------------------------------------------- 浏览器
 # Playwright 的 chromium 默认装进「执行安装的那个用户」的 ~/.cache。

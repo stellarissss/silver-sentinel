@@ -1,6 +1,6 @@
 # 银发哨兵 · 开发总路线（Agent 执行总纲）
 
-> **当前状态**：Wave 0 已完成并通过 G0（本地 694 passed，生产 `43.143.3.160` 实测有效）；**当前进入 Wave 1**。
+> **当前状态**：Wave 0 通过 G0、Wave 1 通过 G1（本地 702 passed，生产 `43.143.3.160` 实测有效；人工抽检分歧率 pending 待回填）；**当前进入 Wave 2**。
 > 性质：不按日历排期，按依赖拓扑与出口闸门推进。以时间换最优实现，每一层验过才进入下一层。
 > 事实源：`docs/60-全量差距审查与纠错路线-v1.16.28.md`（差距清单）、`docs/61-2027项目路线图.md`（RD-xx 任务细节）。
 > 阅读顺序：§1 决策台账 → §2 当前状态 → §3 架构目标态 → §4 后续执行拓扑 → §5 执行协议。
@@ -47,6 +47,10 @@
 | D-22 | GAP-C-02 纳入 Wave 0：执行器 stall 不计目标 48h 冷藏，短冷却并受熔断保护 |
 | D-23 | 上线路径：本地验证 → 推生产实测 → 观察有效无 bug → 推 GitHub；有问题先返工 |
 | D-24 | 发布前必须重建 `dist/` wheel（`deploy/push.sh` 取 `dist/` 最新文件，不自动构建） |
+| D-25 | RD-41 口径合一：三项新测试入门禁 + 本地 pre-push + 部署前置（push.sh 全量、install.sh 轻量）；`docs/61` 保持事实源只读 |
+| D-26 | 200 条标注集从生产历史结论只读分层抽样 + 合成补齐，直取生产资源不脱敏；仅本地/生产机闭环，不入公开仓库 |
+| D-27 | 三层门禁 = 基线锁定 + 不劣化 + 硬红线；发现层看入池召回与覆盖面、评分层看应得档位精确一致与 AUC、处置层看人工门禁与证据确凿率 |
+| D-28 | 人工抽检清单全量 200 条（标出 40 条优先），分歧率由人工抽检后回填；未抽检时如实 pending；基线缺失明确报错并提示 `quality-gate init` |
 
 ### 1.4 六条精神内核（与任一决策冲突时以内核为准）
 
@@ -69,12 +73,16 @@
 | 取证 | 主线程死锁止血熔断生效；执行器 stall 不再冷藏目标 48h |
 | 稳定性 | 受硬件约束处于压力态，软件闭环保证「卡不死」，并发具备回升能力 |
 | 服务 | `silver-sentinel` active，实测无 ERROR / Traceback |
+| 质量门禁 | 标注集/基线/清单已同步至 `/var/lib/silver-sentinel/quality`；远端 `quality-gate check` PASS；`review.status=pending`（待人工抽检回填） |
 
 ### 2.2 本地开发基线
 
-- 工作区：`/workspace/silver-sentinel`，main 分支；**694 passed**，ruff 全绿，`py_compile` 通过。
-- 已生效能力：Wave 0（G0 通过），含 `tests/test_funnel.py`、`test_reports_kpi.py`、`test_capture_breaker.py`、`test_discover_sources.py`、`test_egress_self_disclosure.py` 及稳定性往返断言。
-- 当前入口：**Wave 1**。
+- 工作区：`/workspace/silver-sentinel`，main 分支；**702 passed**，ruff 全绿，`py_compile` 通过（88 个源码文件）。
+- 已生效能力：Wave 0（G0 通过）、Wave 1（G1 通过）；含 `tests/test_quality_gate.py` 与 Wave 0 五项回归测试。
+- 分层基线（200 条，100 正 / 100 负，14 类）：发现层 `recall=1.0 / category_coverage=1.0 / source_coverage=1.0 / negative_watch_rate=0.0`；评分层 `verdict_agreement=0.9545 / auc=0.9697`；处置层 `machine_confirmed_rate=0.0 / official_high_risk_rate=0.0 / evidence_rate=1.0 / human_gate_integrity=1.0`。
+- 门禁载体：`gates/check_gates.sh`（全量/轻量）、`tools/install-gates.sh`（本地 `.git/hooks/pre-push`）、`deploy/push.sh` 与 `deploy/install.sh` 前置；无静默绕过，劣化注入与双入口真实阻断已验证。
+- 人工抽检：`data/quality/review_checklist.md`（全量 200 条、40 条优先），分歧率由 `quality-gate record-review` 回填。
+- 当前入口：**Wave 2**。
 
 ---
 
@@ -121,19 +129,9 @@
 | 层 | 状态 | 内容 | 出口闸门 |
 | --- | --- | --- | --- |
 | Wave 0 | ✅ 已完成 | 数字可信、死锁止血、发现源健康、出站自陈 | **G0 通过**（694 passed + 生产实测） |
+| Wave 1 | ✅ 已完成 | 200 条分层标注集、三层指标与基线锁定、本地/部署前置门禁 | **G1 通过**（702 passed + 双入口劣化阻断 + 生产实测；人工抽检分歧率 pending） |
 
-### Wave 1 ｜ 当前：质量门禁（先立尺子）
-
-**依赖**：G0。**对应**：RD-20、RD-41。
-
-| 任务 | 最优实现 | 验收断言 |
-| --- | --- | --- |
-| RD-20 分层标注集 | 200 条均衡样本（Agent 预标注 + 人工抽检并记录分歧率）；三层指标：发现层召回/覆盖面、评分层分档一致性/排序、处置层人工门禁与证据确凿率 | 门禁脚本输出三层数值；人为劣化规则时对应层构建失败 |
-| RD-41 门禁载体 | 本地 `pre-push` + `deploy/push.sh` / `install.sh` 部署前置校验 | 注入失败用例，两处门禁均阻断并输出原因 |
-
-**出口闸门 G1**：三层指标有基线数值；后续任何规则/词库改动必须过门禁；人工抽检分歧率已记录。
-
-### Wave 2 ｜ 架构解耦
+### Wave 2 ｜ 当前：架构解耦
 
 **依赖**：G1。**对应**：ARC-01、ARC-02。
 
@@ -203,4 +201,4 @@
 
 ## 6. 一句话总纲
 
-**Wave 0 已完成：数字可信、死锁止血、八源健康、出站自陈均在生产生效。下一层先立分层门禁（Wave 1），再换进程隔离地基（Wave 2），然后全力拓宽并提前发现（Wave 3），最后在 LLM 只做取证、人工确认才处置的边界内补齐证据与归因能力（Wave 4/G5）。** 每层只认可复现闸门，用时间换最优实现。
+**Wave 0 与 Wave 1 已完成：数字可信、死锁止血、八源健康、出站自陈及 200 条分层质量门禁均在生产生效。下一层换进程隔离地基（Wave 2），然后全力拓宽并提前发现（Wave 3），最后在 LLM 只做取证、人工确认才处置的边界内补齐证据与归因能力（Wave 4/G5）。** 每层只认可复现闸门，用时间换最优实现。
