@@ -27,18 +27,21 @@ def test_pool_reset_breaker_opens_and_half_opens(fresh_db, monkeypatch):
         cap._record_pool_reset()
     assert any(k == "capture.pool_reset_circuit_open" for k, _ in events)
 
-    submitted = []
-    monkeypatch.setattr(cap._CAPTURE_POOL, "submit", lambda *a, **kw: submitted.append(1))
+    spawned = []
+    monkeypatch.setattr(cap, "_build_capture_spec", lambda aid: {
+        "asset_id": aid, "kind": "domain", "value": "x.cn", "tier": "watch", "meta": {},
+    })
+    monkeypatch.setattr(cap.subprocess, "Popen", lambda *a, **kw: spawned.append(1))
     result = cap.capture_asset(1)
     assert result["ok"] is False
-    assert not submitted, "熔断期间不得再拉起 Chromium"
+    assert not spawned, "熔断期间不得再拉起取证子进程"
 
     clock[0] += cap._CAPTURE_BREAKER_COOLDOWN + 1
-    monkeypatch.setattr(cap._CAPTURE_POOL, "submit", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should submit")))
+    monkeypatch.setattr(cap.subprocess, "Popen", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should spawn")))
     try:
         cap.capture_asset(1)
     except AssertionError:
-        pass  # 半开已放行到 submit
+        pass  # 半开已放行到启动子进程
     else:
         raise AssertionError("半开未放行试探")
 

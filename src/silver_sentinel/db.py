@@ -330,6 +330,9 @@ def init_db() -> None:
                 conn.execute(text(ddl))
             except Exception:  # 索引失败不该阻断启动
                 log.debug("索引创建跳过：%s", ddl)
+        # ARC-01：早期源曾把资产类型 domain 误写进队列 kind，主进程消费者会漏领
+        if "discover_queue" in existing_tables:
+            conn.execute(text("UPDATE discover_queue SET kind='candidate' WHERE kind='domain'"))
 
 
 def reset_engine(db_url: str | None = None) -> None:

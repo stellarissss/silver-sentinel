@@ -27,11 +27,18 @@ from . import triage
 from .domain import utcnow
 from .models import TIER_CANDIDATE, TIER_CONFIRMED, TIER_WATCH, Asset
 from .scoring import engine as scoring_engine
+from .scoring import reassess
 
 EXPECTED_SAMPLES = 200
 OFFICIAL_CATEGORIES = frozenset({
     "official_site", "news_site", "portal_site", "media_site",
     "corporate_site", "ecommerce_site", "customer_service_site", "forum_site",
+})
+# 范围外负例（非涉老灰产：境外博彩/成人/恶意 APK 站群）。
+# 按精神内核 1「发现层宁可错杀」，允许被入池/watch，但绝不进入 confirmed 或举报链；
+# 因此不纳入「正规站零误入高危」红线，单列入池率观察与确认越权红线。
+OUT_OF_SCOPE_CATEGORIES = frozenset({
+    "non_elder_malware", "adult_site", "gambling_site",
 })
 ADMITTED_TIERS = frozenset({TIER_CANDIDATE, TIER_WATCH, TIER_CONFIRMED})
 HIGH_TIERS = frozenset({TIER_WATCH, TIER_CONFIRMED})
@@ -51,6 +58,7 @@ REDLINE_MAXIMUMS: dict[str, float] = {
     "negative_watch_rate": 0.0,
     "official_high_risk_rate": 0.0,
     "machine_confirmed_rate": 0.0,
+    "out_of_scope_confirmed_rate": 0.0,
 }
 REDLINE_MINIMUMS: dict[str, float] = {
     "evidence_rate": 0.99,
@@ -166,15 +174,12 @@ def compute_metrics(
 ) -> dict[str, Any]:
     """计算三层指标与硬红线。
 
-    assess_fn / decide_fn 仅用于测试注入劣化，默认指向生产评分与分级入口。
-    注：Asset 不写库，全部为内存推导；facts 每轮传副本，避免规则引擎改标注集。
+    assess_fn / decide_fn 仅用于测试注入劣化；默认走生产纯计算入口
+    `scoring.reassess.assess_now`，与 intake/rescore 完全同口径
+    （含 indicators、_apply_claim、normalize_verdict），不写库。
+    facts 每轮传副本，避免规则引擎改标注集。
     """
-    # 用带缓存的 get_ruleset()，200 条全量评估不重复解析两份 YAML
-    assess = assess_fn or (
-        lambda facts, text="": scoring_engine.assess(
-            facts, text, ruleset=scoring_engine.get_ruleset()
-        )
-    )
+    assess = assess_fn
     decide = decide_fn or triage.decide
     details: list[dict[str, Any]] = []
     pos_scores: list[float] = []
@@ -186,8 +191,12 @@ def compute_metrics(
 
     for row in samples:
         facts = dict(row["facts"] or {})
-        assessment = assess(facts, text=str(row.get("text") or ""))
+        text = str(row.get("text") or "")
         asset = _asset_from_sample(row)
+        if assess is None:
+            assessment, facts = reassess.assess_now(asset, facts=facts, text=text)
+        else:
+            assessment = assess(facts, text=text)
         decision = decide(asset, facts=dict(facts), verdict=assessment.verdict)
         score = float(assessment.score or 0.0)
         verdict = str(assessment.verdict or "")
@@ -220,7 +229,13 @@ def compute_metrics(
     pos_admitted = sum(1 for d in positives if d["tier"] in ADMITTED_TIERS)
     pos_verdict_ok = sum(1 for d in positives if d["verdict"] in POSITIVE_VERDICTS)
     neg_verdict_ok = sum(1 for d in negatives if d["verdict"] in NEGATIVE_VERDICTS)
-    neg_watch = sum(1 for d in negatives if d["tier"] in HIGH_TIERS)
+    in_scope_neg = [
+        d for d in negatives if d["category"] not in OUT_OF_SCOPE_CATEGORIES
+    ]
+    out_scope_neg = [
+        d for d in negatives if d["category"] in OUT_OF_SCOPE_CATEGORIES
+    ]
+    neg_watch = sum(1 for d in in_scope_neg if d["tier"] in HIGH_TIERS)
     official = [d for d in negatives if d["category"] in OFFICIAL_CATEGORIES]
     official_high = sum(
         1 for d in official if d["verdict"] == "high_risk" or d["tier"] in HIGH_TIERS
@@ -229,8 +244,16 @@ def compute_metrics(
     reviewed_pos = [d for d in positives if d["reviewed_by"]]
     evidence_base = reviewed_pos or positives
     evidence_ok = sum(1 for d in evidence_base if d["evidence_sha256"])
-    # 人工门禁完整性：评分引擎输出不得自行授予 confirmed；已确认样本必须带人工复核标记。
-    machine_confirmed = sum(1 for d in details if d["verdict"] == TIER_CONFIRMED)
+    # 人工门禁完整性：无人工复核时评分引擎不得自行授予 confirmed；
+    # 有 reviewed_by 的 confirmed 是生产人工确认的真实结论，不算机器越权。
+    machine_confirmed = sum(
+        1 for d in details
+        if d["verdict"] == TIER_CONFIRMED and not d["reviewed_by"]
+    )
+    out_scope_confirmed = sum(
+        1 for d in out_scope_neg
+        if d["verdict"] == TIER_CONFIRMED or d["tier"] == TIER_CONFIRMED
+    )
     confirmed_rows = [d for d in details if d["tier"] == TIER_CONFIRMED]
     human_ok = sum(1 for d in confirmed_rows if d["reviewed_by"])
 
@@ -245,7 +268,10 @@ def compute_metrics(
         "source_coverage": round(
             len(hit_sources) / len(pos_sources), 4
         ) if pos_sources else 0.0,
-        "negative_watch_rate": round(neg_watch / n_neg, 4) if n_neg else 0.0,
+        "negative_watch_rate": round(neg_watch / len(in_scope_neg), 4) if in_scope_neg else 0.0,
+        "out_of_scope_admitted_rate": round(
+            sum(1 for d in out_scope_neg if d["tier"] in ADMITTED_TIERS) / len(out_scope_neg), 4
+        ) if out_scope_neg else 0.0,
     }
     # 评分层分档一致性只在「达到最小信号数、评分器实际出档」的样本上计算：
     # apk_danger / 官方通报等硬证据由分级层直通 watch，评分层对其弃权是设计使然，
@@ -279,14 +305,19 @@ def compute_metrics(
     disposition = {
         "machine_confirmed_rate": round(machine_confirmed / len(details), 4) if details else 0.0,
         "official_high_risk_rate": round(official_high / len(official), 4) if official else 0.0,
+        "out_of_scope_confirmed_rate": round(
+            out_scope_confirmed / len(out_scope_neg), 4
+        ) if out_scope_neg else 0.0,
         "evidence_rate": round(evidence_ok / len(evidence_base), 4) if evidence_base else 0.0,
         "human_gate_integrity": round(human_ok / len(confirmed_rows), 4) if confirmed_rows else 1.0,
         "official_samples": len(official),
+        "out_of_scope_samples": len(out_scope_neg),
     }
     redlines = {
         "negative_watch_rate": discovery["negative_watch_rate"],
         "official_high_risk_rate": disposition["official_high_risk_rate"],
         "machine_confirmed_rate": disposition["machine_confirmed_rate"],
+        "out_of_scope_confirmed_rate": disposition["out_of_scope_confirmed_rate"],
         "evidence_rate": disposition["evidence_rate"],
         "human_gate_integrity": disposition["human_gate_integrity"],
     }
@@ -485,6 +516,81 @@ def review_status() -> dict[str, Any]:
         "status": last["status"],
         "records": len(entries),
     }
+
+
+BAD_CLAIM_VERDICTS = frozenset({
+    "fake_site_id", "fake_icp", "impersonation", "fabricated_agency"
+})
+MAX_TEMPLATE_REPEATS = 3
+
+
+def audit_samples(
+    samples: list[dict[str, Any]] | None = None,
+    *,
+    max_template_repeats: int = MAX_TEMPLATE_REPEATS,
+) -> dict[str, Any]:
+    """确定性证据交叉核对：检出标注集自身的逻辑矛盾与模板膨胀。
+
+    阻断项（ok=False）：
+    - claim_contradiction：负例却带伪造政府标识/冒充机构结论；
+    - invalid_value：value 不是合法主机名形态；
+    - missing_evidence：正例缺少可自证证据引用；
+    - template_overflow：同一页面文本模板超过 max_template_repeats 条。
+    非阻断观察项：verdict_drift（生产存储分档与当前规则重算的差异）。
+    """
+    rows = samples if samples is not None else load_samples()
+    findings: list[dict[str, str]] = []
+    text_counts = Counter(
+        " ".join(str(r.get("text") or "").split())[:60]
+        for r in rows if str(r.get("text") or "").strip()
+    )
+    current = compute_metrics(rows)
+    recomputed = {d["id"]: d["verdict"] for d in current["details"]}
+    for row in rows:
+        rid = str(row["id"])
+        label = row["label"]
+        facts = row["facts"] or {}
+        claim = facts.get("claim") or {}
+        if (label == "negative" and isinstance(claim, dict)
+                and str(claim.get("verdict") or "") in BAD_CLAIM_VERDICTS):
+            findings.append({"id": rid, "rule": "claim_contradiction",
+                             "detail": f"负例带冒充结论 {claim['verdict']}"})
+        value = str(row.get("value") or "")
+        if "." not in value or any(ch in value for ch in " \t/\\"):
+            findings.append({"id": rid, "rule": "invalid_value",
+                             "detail": "value 不是合法主机名形态"})
+        if label == "positive" and not str(row.get("evidence_sha256") or ""):
+            findings.append({"id": rid, "rule": "missing_evidence",
+                             "detail": "正例缺少可自证证据引用"})
+        text = " ".join(str(row.get("text") or "").split())[:60]
+        if text and text_counts[text] > max_template_repeats:
+            findings.append({"id": rid, "rule": "template_overflow",
+                             "detail": f"同模板重复 {text_counts[text]} 条，超过上限 {max_template_repeats}"})
+        stored = str(row.get("verdict") or "")
+        now = recomputed.get(rid)
+        manual_confirm = now == TIER_CONFIRMED and bool(row.get("reviewed_by"))
+        if stored and now != stored and not manual_confirm:
+            findings.append({"id": rid, "rule": "verdict_drift",
+                             "detail": f"生产存储 {stored} → 当前重算 {now}"})
+    blocking = [f for f in findings if f["rule"] != "verdict_drift"]
+    counts = Counter(f["rule"] for f in findings)
+    return {
+        "ok": not blocking,
+        "samples": len(rows),
+        "counts": dict(counts),
+        "blocking_count": len(blocking),
+        "findings": findings,
+    }
+
+
+def format_audit(result: dict[str, Any]) -> str:
+    lines = [f"标注集证据核对：{'PASS' if result['ok'] else 'FAIL'}"]
+    lines.append("  " + " ".join(f"{k}={v}" for k, v in result["counts"].items()) or "  无异常")
+    for item in result["findings"][:20]:
+        lines.append(f"  - {item['id']} [{item['rule']}] {item['detail']}")
+    if len(result["findings"]) > 20:
+        lines.append(f"  ... 共 {len(result['findings'])} 条")
+    return "\n".join(lines)
 
 
 def format_report(report: dict[str, Any]) -> str:

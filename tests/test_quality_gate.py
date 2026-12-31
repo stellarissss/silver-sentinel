@@ -50,7 +50,7 @@ def test_labeled_set_and_baseline_are_locked(quality_env):
 
 
 def test_degrading_scoring_rules_fails_scoring_layer(quality_env):
-    rows = _subset(qg.load_samples())
+    rows = qg.load_samples()
     metrics = qg.compute_metrics(rows)
     assert metrics["layers"]["scoring"]["verdict_agreement"] > 0.8
 
@@ -130,6 +130,24 @@ def test_review_disagreement_is_recorded_and_pending_by_default(quality_env):
     assert qg.review_status()["status"] == "recorded"
     assert qg.review_status()["checked_count"] == 3
     assert qg.review_status()["disagreement_rate"] == pytest.approx(0.3333)
+
+
+def test_audit_detects_contradiction_and_template_overflow(quality_env):
+    rows = qg.load_samples()
+    clean = qg.audit_samples(rows)
+    assert clean["ok"], clean["findings"]
+
+    bad = [dict(r) for r in rows]
+    bad[0] = dict(bad[0], label="negative",
+                  facts={**bad[0]["facts"], "claim": {"verdict": "fake_site_id"}})
+    bad[1] = dict(bad[1], evidence_sha256="")
+    bad[2] = dict(bad[2], value="not a host")
+    for i in range(3, 8):
+        bad[i] = dict(bad[i], text="重复模板内容 " * 5)
+    result = qg.audit_samples(bad, max_template_repeats=3)
+    assert not result["ok"]
+    rules = {f["rule"] for f in result["findings"]}
+    assert {"claim_contradiction", "missing_evidence", "invalid_value", "template_overflow"} <= rules
 
 
 def test_checklist_marks_40_priority_samples(quality_env):

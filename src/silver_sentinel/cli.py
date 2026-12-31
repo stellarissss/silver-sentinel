@@ -946,6 +946,10 @@ def cmd_quality_gate(args) -> int:
         report = qg.check()
         print(qg.format_report(report))
         return 0 if report["ok"] else 1
+    if action == "audit":
+        result = qg.audit_samples()
+        print(qg.format_audit(result))
+        return 0 if result["ok"] else 1
     if action == "checklist":
         path = qg.build_checklist()
         print(f"待抽检清单已写入 {path}（优先抽检 {len(qg.priority_ids(qg.load_samples()))} 条）")
@@ -2088,8 +2092,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="只输出 JSON")
     p.set_defaults(func=cmd_eval_production)
 
-    p = sub.add_parser("quality-gate", help="分层质量门禁：init / check / checklist / review-status / record-review")
-    p.add_argument("action", choices=["init", "check", "checklist", "review-status", "record-review"])
+    p = sub.add_parser("quality-gate", help="分层质量门禁：init / check / audit / checklist / review-status / record-review")
+    p.add_argument("action", choices=["init", "check", "audit", "checklist", "review-status", "record-review"])
     p.add_argument("--checked", default="", help="record-review：已人工抽检的 ID，逗号分隔")
     p.add_argument("--disagreed", default="", help="record-review：与预标注分歧的 ID，逗号分隔")
     p.set_defaults(func=cmd_quality_gate)

@@ -18,6 +18,7 @@ CT 流能覆盖「随机命名」的域名，但依赖外部服务可用性；�
 
 from __future__ import annotations
 
+import json
 import logging
 import random
 import threading
@@ -97,97 +98,182 @@ class ProbeResult:
 
 
 class DNSCache:
-    """极简磁盘缓存：域名 -> (结果, 时间戳)。"""
+    """SQLite 持久化 DNS 缓存：按域名点查、按 IP 反查，常驻内存接近零。
+
+    原实现把 51MB 的 dns_cache.json 全量读进 Python 字典，展开到 200~330MB；
+    8 源独立进程里 dnsprobe / morph / ippool 各加载一份，直接把 1.9Gi 生产机
+    推入 swap 颠簸。改为 SQLite 表 + ip 映射表后，三个进程共享同一份磁盘数据，
+    点查与反查都是索引查找，内存占用与缓存规模解耦。
+    旧 dns_cache.json 首次启动时流式导入一次（raw_decode 逐条解析，无内存尖峰）。
+    """
 
     def __init__(self, path: Path, ttl_days: int = 7) -> None:
-        self.path = path
+        self.path = Path(path)
+        self.db_path = self.path.with_suffix(".sqlite3") if self.path.suffix == ".json" else self.path
         self.ttl = ttl_days * 86400
         self._lock = threading.Lock()
-        self._data: dict[str, dict] = {}
-        self._dirty = 0
-        self._load()
+        self._local = threading.local()
+        self._init_db()
+        self._migrate_from_json()
 
-    def _load(self) -> None:
-        if not self.path.is_file():
+    def _conn(self) -> Any:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            import sqlite3
+
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            self._local.conn = conn
+        return conn
+
+    def _init_db(self) -> None:
+        conn = self._conn()
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS dns_cache (
+                domain TEXT PRIMARY KEY,
+                is_exists INTEGER NOT NULL,
+                a TEXT NOT NULL,
+                ns TEXT NOT NULL,
+                cname TEXT NOT NULL,
+                error TEXT NOT NULL,
+                ts REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dns_cache_ip (
+                ip TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                ts REAL NOT NULL,
+                PRIMARY KEY (ip, domain)
+            );
+            CREATE INDEX IF NOT EXISTS ix_dns_cache_ip_ts ON dns_cache_ip (ip, ts);
+            """
+        )
+        conn.commit()
+
+    def _migrate_from_json(self) -> None:
+        if not self.path.is_file() or self.path.suffix != ".json":
             return
+        conn = self._conn()
+        if conn.execute("SELECT 1 FROM dns_cache LIMIT 1").fetchone():
+            return
+        import gc
         try:
-            import json
+            raw = self.path.read_text(encoding="utf-8")
+        except OSError:
+            return
+        decoder = json.JSONDecoder()
+        idx = raw.find("{")
+        if idx < 0:
+            return
+        idx += 1
+        n = len(raw)
+        batch: list[tuple] = []
+        while True:
+            while idx < n and raw[idx] in " \t\r\n,":
+                idx += 1
+            if idx >= n or raw[idx] == "}":
+                break
+            try:
+                key, idx = decoder.raw_decode(raw, idx)
+                while idx < n and raw[idx] in " \t\r\n:":
+                    idx += 1
+                val, idx = decoder.raw_decode(raw, idx)
+            except ValueError:
+                break
+            if isinstance(key, str) and isinstance(val, dict):
+                batch.append((key, val))
+                if len(batch) >= 500:
+                    self._insert_batch(batch)
+                    batch.clear()
+        if batch:
+            self._insert_batch(batch)
+        del raw, batch
+        gc.collect()
+        log.info("DNS 缓存已从 %s 流式迁移到 %s", self.path.name, self.db_path.name)
 
-            self._data = json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            self._data = {}
+    def _insert_batch(self, batch: list[tuple[str, dict]]) -> None:
+        conn = self._conn()
+        rows = []
+        ips = []
+        for domain, row in batch:
+            a = list(row.get("a") or [])
+            ts = float(row.get("ts") or 0.0)
+            rows.append(
+                (
+                    domain, int(bool(row.get("exists"))), json.dumps(a),
+                    json.dumps(list(row.get("ns") or [])), str(row.get("cname") or ""),
+                    str(row.get("error") or ""), ts,
+                )
+            )
+            ips.extend((ip, domain, ts) for ip in a)
+        with self._lock:
+            conn.executemany(
+                "INSERT OR REPLACE INTO dns_cache VALUES (?,?,?,?,?,?,?)", rows
+            )
+            if ips:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO dns_cache_ip VALUES (?,?,?)", ips
+                )
+            conn.commit()
 
     def get(self, domain: str) -> ProbeResult | None:
-        row = self._data.get(domain)
-        if not row:
-            return None
-        if time.time() - row.get("ts", 0) > self.ttl:
+        row = self._conn().execute(
+            "SELECT is_exists, a, ns, cname, error, ts FROM dns_cache WHERE domain=?", (domain,)
+        ).fetchone()
+        if not row or time.time() - row[5] > self.ttl:
             return None
         return ProbeResult(
             domain=domain,
-            exists=bool(row.get("exists")),
-            a_records=row.get("a") or [],
-            ns_records=row.get("ns") or [],
-            cname=row.get("cname") or "",
-            error=row.get("error", ""),
+            exists=bool(row[0]),
+            a_records=json.loads(row[1]) if row[1] else [],
+            ns_records=json.loads(row[2]) if row[2] else [],
+            cname=row[3] or "",
+            error=row[4] or "",
         )
 
     def put(self, result: ProbeResult) -> None:
+        a = list(result.a_records)
+        ts = time.time()
+        conn = self._conn()
         with self._lock:
-            self._data[result.domain] = {
-                "exists": result.exists,
-                "a": result.a_records,
-                "ns": result.ns_records,
-                "cname": result.cname,
-                "error": result.error,
-                "ts": time.time(),
-            }
-            self._dirty += 1
-            if self._dirty >= 200:
-                self._flush()
+            conn.execute(
+                "INSERT OR REPLACE INTO dns_cache VALUES (?,?,?,?,?,?,?)",
+                (
+                    result.domain, int(bool(result.exists)), json.dumps(a),
+                    json.dumps(list(result.ns_records)), result.cname, result.error, ts,
+                ),
+            )
+            conn.execute("DELETE FROM dns_cache_ip WHERE domain=?", (result.domain,))
+            if a:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO dns_cache_ip VALUES (?,?,?)",
+                    [(ip, result.domain, ts) for ip in a],
+                )
+            conn.commit()
 
     def _flush(self) -> None:
-        import json
-
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(self.path)
-            self._dirty = 0
-        except OSError:
-            pass
+        """兼容旧接口：写即落 SQLite，无需全量回写。"""
 
     def flush(self) -> None:
-        with self._lock:
-            self._flush()
+        pass
 
     def reverse(self, ip: str) -> list[str]:
-        """本地被动 DNS：缓存里有哪些域名解析到了这个 IP。
-
-        这是「不花钱的同源调查」——我们为了别的目的查过的 DNS，
-        反过来就是一张「谁和谁同服务器」的表。比任何外部反查 API 都稳，
-        因为它只包含我们亲眼见过的事实。
-        """
         ip = (ip or "").strip()
         if not ip:
             return []
-        out: list[str] = []
-        now = time.time()
-        # 探测是多线程的（workers=16），set() 会并发写 _data。这里必须持锁迭代，
-        # 否则线上会随机抛 "dictionary changed size during iteration" 并被上层吞掉，
-        # 导致同源反查静默漏结果。先复制快照再遍历，锁持有时间最短。
-        with self._lock:
-            snapshot = list(self._data.items())
-        for domain, row in snapshot:
-            if now - row.get("ts", 0) > self.ttl:
-                continue
-            if ip in (row.get("a") or []):
-                out.append(domain)
-        return out
+        cutoff = time.time() - self.ttl
+        return [
+            row[0]
+            for row in self._conn().execute(
+                "SELECT domain FROM dns_cache_ip WHERE ip=? AND ts>=?", (ip, cutoff)
+            ).fetchall()
+        ]
 
     def __len__(self) -> int:
-        return len(self._data)
+        return int(self._conn().execute("SELECT count(*) FROM dns_cache").fetchone()[0])
 
 
 class DNSProbe:

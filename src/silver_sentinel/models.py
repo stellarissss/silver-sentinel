@@ -750,3 +750,65 @@ class VerificationRecord(Base):
         Index("ix_verify_draft_channel", "draft_code", "channel", unique=True),
         Index("ix_verify_followup", "needs_followup", "state"),
     )
+
+
+# ---------------------------------------------------------------- ARC-01 发现源独立进程 + 持久化队列
+# 发现源进程与主进程之间只通过 SQLite 队列通信：源进程负责采集与初步判定，
+# 主进程是唯一写 Asset / DiscoveryEvent 的角色。队列落库而非仅存内存，
+# 保证源进程被杀或主进程重启时，已产出的线索不丢失。
+QUEUE_KIND_CANDIDATE = "candidate"
+QUEUE_KIND_CERT_OBS = "cert_observation"
+QUEUE_STATE_PENDING = "pending"
+QUEUE_STATE_DONE = "done"
+QUEUE_STATE_FAILED = "failed"
+
+
+class DiscoverQueueItem(Base):
+    """发现源 → 主进程的持久化队列表。"""
+
+    __tablename__ = "discover_queue"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(24), default=QUEUE_KIND_CANDIDATE, index=True)
+    source: Mapped[str] = mapped_column(String(24), default="", index=True)
+    consumer: Mapped[str] = mapped_column(String(24), default="main", index=True)
+    payload: Mapped[str] = mapped_column(Text, default="{}")
+    state: Mapped[str] = mapped_column(String(16), default=QUEUE_STATE_PENDING, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    done_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_dq_consumer_state_id", "consumer", "state", "id"),
+        Index("ix_dq_source_created", "source", "created_at"),
+    )
+
+
+class DiscoverSourceState(Base):
+    """每个独立发现源进程的存活心跳（supervisor 看门狗依据）。"""
+
+    __tablename__ = "discover_source_state"
+
+    source: Mapped[str] = mapped_column(String(24), primary_key=True)
+    pid: Mapped[int] = mapped_column(Integer, default=0)
+    alive: Mapped[bool] = mapped_column(Boolean, default=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_heartbeat: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    heartbeat_epoch: Mapped[float] = mapped_column(Float, default=0.0)
+    contributions: Mapped[int] = mapped_column(Integer, default=0)
+    failures: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    restarts: Mapped[int] = mapped_column(Integer, default=0)
+    detail: Mapped[str] = mapped_column(Text, default="")
+
+
+class DiscoverSourceCursor(Base):
+    """下游源对 cert_observation 流的独立消费游标（发布-订阅，不重复写队列）。"""
+
+    __tablename__ = "discover_source_cursor"
+
+    consumer: Mapped[str] = mapped_column(String(24), primary_key=True)
+    last_id: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

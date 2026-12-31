@@ -26,6 +26,7 @@ CT 日志 / certstream / DNS 探测 / 人工导入
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -60,6 +61,8 @@ from .keywords import get_library
 from .morph import BULK_MIN_DOMAINS
 from .morph import assess as morph_assess
 from .pivot import PivotEngine
+from .queue import DiscoveryQueue
+from .supervisor import SourceSupervisor
 
 log = logging.getLogger(__name__)
 
@@ -212,6 +215,20 @@ class DiscoverStats:
         }
 
 
+def _cert_observation_from_dict(data: dict[str, Any]) -> CertObservation:
+    return CertObservation(
+        domain=str(data.get("domain") or ""),
+        all_domains=list(data.get("all_domains") or []),
+        issuer=str(data.get("issuer") or ""),
+        not_before=str(data.get("not_before") or ""),
+        fingerprint=str(data.get("fingerprint") or ""),
+        log_url=str(data.get("log_url") or ""),
+        entry_index=int(data.get("entry_index") or 0),
+        source=str(data.get("source") or "ct_poll"),
+        note=str(data.get("note") or ""),
+    )
+
+
 class Deduper:
     """两级去重：内存 LRU 挡批量内重复，数据库唯一键挡跨批。"""
 
@@ -275,6 +292,11 @@ class DiscoveryEngine:
             for name in SOURCE_NAMES
         }
         self._source_health_lock = threading.Lock()
+        # ARC-01：8 源独立子进程 + SQLite 持久化队列；主进程只消费并落库
+        self._queue = DiscoveryQueue()
+        self._supervisor: SourceSupervisor | None = None
+        self._queue_thread: threading.Thread | None = None
+        self._last_prune = time.monotonic()
 
     def _source_ok(self, name: str, count: int = 1) -> None:
         with self._source_health_lock:
@@ -302,41 +324,20 @@ class DiscoveryEngine:
 
         if settings.allow_network:
             (settings.data_dir / "ct_state").mkdir(parents=True, exist_ok=True)
-            # 日志清单的选择放到后台线程做：探测 20 多条日志要十几秒，
-            # 不能把 API 启动卡住（健康检查会被容器判死）。
-            self._threads.append(
-                threading.Thread(target=self._ct_manager, name="discover-ct-mgr", daemon=True)
-            )
-            self._threads.append(
-                threading.Thread(target=self._dns_loop, name="discover-dns", daemon=True)
-            )
+            self._seeds = SeedGenerator()
+            self._dns = DNSProbe(settings.data_dir / "dns_cache.json")
             self._threads.append(
                 threading.Thread(target=self._flush_loop, name="discover-flush", daemon=True)
             )
-            if settings.harvest_enabled:
-                self._threads.append(
-                    threading.Thread(
-                        target=self._harvest_loop, name="discover-harvest", daemon=True
-                    )
-                )
-            self._ippool = BadIPPool(settings.data_dir / "bad_ips.json")
-            self._pivoter = PivotEngine()
-            self._threads.append(
-                threading.Thread(target=self._shape_loop, name="discover-shape", daemon=True)
+            for t in self._threads:
+                t.start()
+            self._supervisor = SourceSupervisor(queue=self._queue, engine=self)
+            self._supervisor.start()
+            self._queue_thread = threading.Thread(
+                target=self._queue_loop, name="discover-queue", daemon=True
             )
-            self._threads.append(
-                threading.Thread(target=self._ippool_loop, name="discover-ippool", daemon=True)
-            )
-            self._seeds = SeedGenerator()
-            self._dns = DNSProbe(settings.data_dir / "dns_cache.json")
-
-            if settings.ct_stream_enabled and settings.ct_stream_url:
-                self._stream = CertStreamClient(settings.ct_stream_url, self._on_ct_batch)
-                self._stream.start()
-
-        for t in self._threads:
-            t.start()
-        log.info("发现引擎已启动：CT 跟随 %s 条日志 + DNS 探测", settings.ct_poll_logs or "自动选择")
+            self._queue_thread.start()
+        log.info("发现引擎已启动：8 源独立子进程 + SQLite 持久化队列，主进程唯一落库")
 
     # ------------------------------------------------------------ 日志清单管理
     def _resolve_logs(self) -> list[str]:
@@ -407,37 +408,131 @@ class DiscoveryEngine:
     def stop(self) -> None:
         self._stop.set()
         self._running = False
+        if self._supervisor is not None:
+            self._supervisor.stop()
+            self._supervisor = None
         if self._stream:
             self._stream.stop()
         self._flush(force=True)
 
     def ensure_running(self) -> bool:
-        """看门狗用：发现线程死掉后重建。
+        """看门狗用：确保主进程消费线程与源 supervisor 存活。
 
-        重启会短暂出现重复线程（旧的还活着的那几条），所以加 10 分钟冷却，
-        避免看门狗自己把引擎抖成震荡。重复的 flush 有锁、重复的探测会命中
-        去重器，代价远小于「发现层悄悄停了三天没人知道」。
+        单个源进程死亡由 supervisor 独立重启，不影响其余源；只有主进程
+        队列消费线程或 supervisor 自身死亡时才重建，保留 10 分钟冷却防震荡。
         """
         if not settings.discover_enabled or not settings.allow_network:
             return False
         if not self._running:
             self.start()
             return True
-        if all(t.is_alive() for t in self._threads):
+        queue_ok = self._queue_thread is not None and self._queue_thread.is_alive()
+        sup_ok = self._supervisor is not None and self._supervisor.alive()
+        flush_ok = all(t.is_alive() for t in self._threads)
+        if queue_ok and sup_ok and flush_ok:
             return True
         now = time.monotonic()
         if now - getattr(self, "_last_restart", 0.0) < 600:
             return False
-        log.error("发现线程有死亡（%d/%d 存活），重启引擎", sum(t.is_alive() for t in self._threads), len(self._threads))
+        log.error("发现主进程消费/supervisor 死亡（queue=%s sup=%s），重建引擎", queue_ok, sup_ok)
         self._last_restart = now
         try:
             self.stop()
         except Exception:  # noqa: BLE001
             log.debug("停止旧引擎失败", exc_info=True)
-        self._threads = [t for t in self._threads if t.is_alive()]
+        self._queue_thread = None
+        self._threads = []
         self._running = False
         self.start()
         return True
+
+    # ------------------------------------------------------------ 队列消费（主进程唯一落库）
+    def _queue_loop(self) -> None:
+        loop = 0
+        while not self._stop.is_set():
+            loop += 1
+            try:
+                items = self._queue.claim(consumer="main", limit=200)
+                if items:
+                    ids = [it["id"] for it in items]
+                    try:
+                        for it in items:
+                            self._consume_queue_item(it["source"], it["payload"])
+                        self._queue.ack(ids)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("发现队列消费失败（%d 条）：%s", len(ids), exc)
+                        self._queue.fail(ids, str(exc)[:300])
+                if loop % 2 == 0:
+                    self._sync_source_health()
+                now = time.monotonic()
+                if now - self._last_prune > 60:
+                    self._last_prune = now
+                    self._queue.prune()
+                if not items:
+                    self._stop.wait(1.0)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("发现队列循环异常：%s", exc, exc_info=True)
+                self._stop.wait(1.0)
+
+    def _consume_queue_item(self, source: str, payload: dict[str, Any]) -> None:
+        op = payload.get("op") or "candidate"
+        if op == "metric":
+            metrics = payload.get("metrics") or {}
+            for key, delta in metrics.items():
+                if hasattr(self.stats, key) and isinstance(delta, (int, float)):
+                    setattr(self.stats, key, getattr(self.stats, key) + int(delta))
+            self._source_ok(source, int(metrics.get("seen", 0) or metrics.get("matched", 0) or 0))
+            return
+        if op == "pivot_done":
+            asset_id = payload.get("asset_id")
+            if asset_id is None:
+                return
+            with session_scope() as s:
+                asset = s.get(Asset, int(asset_id))
+                if asset is not None:
+                    meta = dict(asset.meta or {})
+                    meta["pivot_at"] = utcnow().isoformat()
+                    meta["pivot_hits"] = int(payload.get("pivot_hits") or 0)
+                    asset.meta = meta
+            return
+        if op != "candidate":
+            return
+        obs_data = payload.get("obs")
+        obs = _cert_observation_from_dict(obs_data) if obs_data else None
+        key = str(payload.get("dedupe_key") or payload.get("value") or "")
+        if key and not self.deduper.add(key):
+            self.stats.duplicated += 1
+            return
+        with self._pending_lock:
+            self.pending.append(
+                (
+                    obs,
+                    str(payload.get("kind") or "domain"),
+                    str(payload.get("value") or ""),
+                    float(payload.get("score") or 0.0),
+                    list(payload.get("terms") or []),
+                    str(payload.get("host") or ""),
+                    bool(payload.get("fast_screen")),
+                )
+            )
+
+    def _sync_source_health(self) -> None:
+        """把子进程心跳并入八源健康面板，保留 _source_ok/_source_fail 语义。"""
+        states = self._queue.all_source_states()
+        with self._source_health_lock:
+            for name, st in states.items():
+                if name not in self._source_health:
+                    continue
+                h = self._source_health[name]
+                h["contributions"] = int(st.get("contributions") or 0)
+                h["failures"] = int(st.get("failures") or 0)
+                h["last_error"] = st.get("last_error") or ""
+                h["last_success"] = st.get("last_heartbeat") or ""
+                h["pid"] = int(st.get("pid") or 0)
+                h["alive"] = bool(st.get("alive"))
+                h["restarts"] = int(st.get("restarts") or 0)
+                if st.get("detail"):
+                    h["detail"] = st["detail"]
 
     # ------------------------------------------------------------ CT 轮询
     def _ct_loop(self, follower) -> None:
@@ -1439,16 +1534,29 @@ class DiscoveryEngine:
     # ------------------------------------------------------------ 状态
     def status(self) -> dict[str, Any]:
         followers = list(self._followers)
+        sup_status = self._supervisor.status() if self._supervisor is not None else {}
+        follower_rows = [f.status() for f in followers]
+        if not follower_rows:
+            detail = self._source_health.get("ct", {}).get("detail", "")
+            if detail:
+                try:
+                    follower_rows = json.loads(detail)
+                except (ValueError, TypeError):
+                    follower_rows = []
         return {
             "running": self._running,
             "stats": self.stats.as_dict(),
             "sources": self._source_status(),
+            "supervisor": sup_status,
+            "queue": self._queue.stats(),
             "keyword_library": self.lib.stats(),
-            "followers": [f.status() for f in followers],
+            "followers": follower_rows,
             "followers_total_lag": sum(
-                (f.status().get("lag") or 0) for f in followers if not getattr(f, "retired", False)
+                (f.get("lag") or 0) for f in follower_rows if not f.get("retired", False)
             ),
-            "followers_frozen": sum(1 for f in followers if f.frozen and not getattr(f, "retired", False)),
+            "followers_frozen": sum(
+                1 for f in follower_rows if f.get("frozen") and not f.get("retired", False)
+            ),
             "stream": self._stream.status() if self._stream else None,
             "dns": self._dns.stats if self._dns else None,
             "seeds": self._seeds.stats() if self._seeds else None,

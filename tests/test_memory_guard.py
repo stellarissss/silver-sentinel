@@ -1,18 +1,18 @@
-"""内存看门狗：小内存机器上不让取证把系统推入 swap 颠簸。
-
-线上 v1.16.11 之后仍反复卡死，根因是内存见底时继续拉起 Chromium：
-取证线程卡在 do_swap_page → 90s 超时 → 重建线程池但没关旧浏览器 →
-新线程又拉起一个 Chromium → RSS 一路涨到 1.3G → 整机卡死。
+"""内存看门狗与进程组回收：不让取证把系统推入 swap 颠簸或留下孤儿 Chromium。
 
 这里钉住三件事：
 1. available_memory_mb / memory_ok 阈值判断正确；
-2. 超时重建线程池时会主动 close 浏览器（释放卡住的 Chromium）；
+2. 超时强杀按进程组回收，确认组内无残留进程；
 3. 浏览器回收阈值收紧到小内存机可接受的范围。
 """
 
 from __future__ import annotations
 
 import io
+import os
+import signal
+import subprocess
+import sys
 
 
 def test_available_memory_mb_reads_memavailable(monkeypatch):
@@ -52,21 +52,26 @@ def test_memory_ok_respects_threshold(monkeypatch):
     assert capture.memory_ok() is True
 
 
-def test_reset_pool_closes_browser(monkeypatch):
-    """超时重建线程池必须先关掉卡住的浏览器，否则内存一路累积。"""
+def test_kill_process_group_reaps_all_children():
+    """超时强杀必须回收整个进程组，不留孤儿 sleep/Chromium 进程。"""
     from silver_sentinel import capture
 
-    closed = []
-
-    class FakeSandbox:
-        def close(self):
-            closed.append(True)
-
-    monkeypatch.setattr(capture, "get_web_sandbox", lambda: FakeSandbox())
-    capture._reset_capture_pool()
-    assert closed == [True], "重建线程池时应主动 close 浏览器释放内存"
-    # 重建后仍是单 worker 线程池
-    assert capture._CAPTURE_POOL._max_workers == 1
+    code = "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); time.sleep(60)"
+    proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+    try:
+        capture._kill_process_group(proc)
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError("进程组仍存活，存在孤儿进程")
+        assert proc.poll() is not None
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def test_worker_skips_tick_when_budget_zero(monkeypatch):

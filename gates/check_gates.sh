@@ -21,9 +21,9 @@ export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 
 log "门禁模式：$MODE"
 
-TOTAL=3
+TOTAL=4
 if [ "$MODE" = "full" ]; then
-  TOTAL=4
+  TOTAL=5
   log "1/$TOTAL 单元与回归测试（pytest）"
   "$PY" -m pytest -q -p no:pylama || die "pytest 失败，禁止推送/部署"
 fi
@@ -47,5 +47,9 @@ PYEOF
 STEP=$((STEP + 1))
 log "$STEP/$TOTAL 分层质量门禁（标注集/基线/硬红线）"
 "$PY" -m silver_sentinel.cli quality-gate check || die "分层质量门禁失败，禁止推送/部署"
+
+STEP=$((STEP + 1))
+log "$STEP/$TOTAL 标注集证据核对（确定性交叉校验）"
+"$PY" -m silver_sentinel.cli quality-gate audit || die "标注集证据核对失败，禁止推送/部署"
 
 log "全部门禁通过"

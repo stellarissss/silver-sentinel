@@ -112,4 +112,9 @@ def fresh_db(tmp_path, monkeypatch):
 
     reset_engine(settings.db_url)
     Base.metadata.create_all(get_engine())
+    # 发现引擎是进程级单例，持有队列与源健康状态；换库时必须一并重建，
+    # 避免单元测试间相互污染（ARC-01）。
+    from silver_sentinel.discover import engine as discover_engine
+
+    discover_engine._engine = None
     return tmp_path

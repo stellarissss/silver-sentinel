@@ -19,11 +19,13 @@ import json
 import logging
 import os
 import re
+import signal
+import subprocess
+import sys
 import threading
 import time
+import uuid
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -171,19 +173,18 @@ _MAX_HTML = 8_000_000
 _MAX_TEXT = 2_000_000
 _MAX_NETWORK = 4_000_000
 
-# 一次只跑一个 Chromium：手动点「立即取证」、队列 worker、监控复访会同时来敲门。
-# 而且 Playwright 的同步 API 绑死创建它的线程——同一实例换线程用会直接报
-# "Cannot switch to a different thread"。所以不是加锁，是固定放在一个专用线程里执行。
-_CAPTURE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ss-capture")
-# 单次取证的硬上限。沙箱自身 45 秒超时，加上 APK 下载与截图，留足余量。
-# 从 150s 收紧到 90s：一个卡死的站每多钉 1 秒，Chromium 就多占 1 秒几百 MB，
-# 在 2G 小机上足以把系统推入 swap 颠簸。90s 仍覆盖 45s 沙箱 + 大包下载 + 两张截图，
-# 但把单次卡死危害窗口砍掉 40%。配合 STALL 长冷却，卡死站一天只碰一次。
+# 一次只跑一个取证子进程：手动点「立即取证」、队列 worker、监控复访会同时来敲门。
+# 子进程独立进程组启动，主进程 wait(timeout) 超时后 os.killpg 强杀整个进程组，
+# 彻底回收卡死的 Chromium 进程树，主线程不再被死锁的 Playwright 钉住（ARC-02）。
 _CAPTURE_TIMEOUT = 90
+_CAPTURE_PROC_LOCK = threading.Lock()
+_ACTIVE_CAPTURE_PROC: subprocess.Popen | None = None
 
-# 主线程死锁止血（GAP-C-01）：重建线程池本身要同步 close() 卡死的 Chromium，
-# 短时间反复重建会把主线程与内存一起拖垮。10 分钟内超过 5 次即熔断取证，
-# 30 分钟后半开放行 1 条试探；试探再卡死则立即重开熔断。
+# 单次取证的临时输入/结果文件目录；证据本体写入证据仓，主进程读结果落库。
+_CAPTURE_TMP_DIRNAME = "capture-ipc"
+
+# 执行器故障止血（GAP-C-01）：子进程超时或崩溃达阈值即熔断取证，
+# 10 分钟内超过 5 次暂停 30 分钟，之后半开放行 1 条试探；试探再失败立即重开熔断。
 _POOL_RESET_WINDOW = 600.0
 _POOL_RESET_LIMIT = 5
 _CAPTURE_BREAKER_COOLDOWN = 1800.0
@@ -197,7 +198,7 @@ def _open_circuit(resets: int, *, half_open_failed: bool = False) -> None:
     global _CAPTURE_BREAKER_UNTIL
     _CAPTURE_BREAKER_UNTIL = time.monotonic() + _CAPTURE_BREAKER_COOLDOWN
     log.error(
-        "取证线程池重建 %d 次/%ds%s，熔断取证 %ds",
+        "取证子进程超时/崩溃 %d 次/%ds%s，熔断取证 %ds",
         resets, int(_POOL_RESET_WINDOW), "（半开试探失败）" if half_open_failed else "",
         int(_CAPTURE_BREAKER_COOLDOWN),
     )
@@ -778,64 +779,167 @@ def _set_capture_state(asset_id: int, state: str, error: str = "") -> None:
             asset.last_capture_at = utcnow()
 
 
+def _capture_ipc_dir() -> Path:
+    d = settings.data_dir / _CAPTURE_TMP_DIRNAME
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _capture_subprocess_env() -> dict[str, str]:
+    env = dict(os.environ)
+    src = Path(__file__).resolve().parents[2]
+    if src.is_dir():
+        cur = env.get("PYTHONPATH", "")
+        parts = [p for p in cur.split(os.pathsep) if p] if cur else []
+        if str(src) not in parts:
+            env["PYTHONPATH"] = os.pathsep.join([str(src), *parts])
+    # 主进程可能被测试或启动参数覆写了 data_dir；显式下发给子进程，保证
+    # 证据仓路径与临时 JSON 落点一致。
+    env["SILVER_DATA_DIR"] = str(settings.data_dir)
+    return env
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """强杀子进程及其 Chromium 进程树，并确认进程组已消失（无孤儿）。"""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, 0)
+    except OSError:
+        return
+    # 极端情况下组内仍有存活成员，再补一次 SIGKILL
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _build_capture_spec(asset_id: int) -> dict[str, Any]:
+    """主进程读取资产快照并计算 APK 配额，子进程不接触数据库写操作。"""
+    with session_scope() as s:
+        asset = s.get(Asset, asset_id)
+        if asset is None:
+            return {"missing": True}
+        spec = {
+            "asset_id": asset_id,
+            "kind": asset.kind,
+            "value": asset.value,
+            "tier": asset.tier,
+            "state": asset.capture_state or "pending",
+            "meta": dict(asset.meta or {}),
+        }
+    daily_limit = (
+        runtime_settings.get_int(runtime_settings.CAPTURE_APK_DAILY_MB, 0)
+        or _apk_daily_limit_mb()
+    ) * 1024 * 1024
+    spec["apk_quota_left_bytes"] = max(0, daily_limit - _apk_used_today() * 1024 * 1024)
+    return spec
+
+
 def capture_asset(asset_id: int) -> dict[str, Any]:
-    """取证入口：固定丢给唯一的工作线程，排队执行。
+    """取证入口：单任务独立子进程 + 进程组强杀（ARC-02）。
 
-    两个原因必须这么做：
-    1. 一次取证要拉起 Chromium（首屏 + 全页截图 + 网络录制），峰值几百 MB，
-       2G 的小机器并发两次就是 OOM；
-    2. Playwright 的同步对象与创建它的线程绑定，换线程复用会报
-       `Cannot switch to a different thread`——加锁解决不了，只有换线程身份。
-
-    等不到就如实返回「忙」，不要静默失败，也不要让调用方无限期挂着。
+    子进程完成 Playwright 取证、证据文件写入证据仓与事实抽取，结果以 JSON 回流；
+    主进程是唯一数据库写者。超时或子进程崩溃直接 killpg 回收整个进程组，
+    归为 executor_stall（本方执行器故障），不冷藏目标 48h。
     """
+    global _ACTIVE_CAPTURE_PROC
     # 浏览器运行时根本没装（playwright / chromium 缺失）时，重启进程一万次
-    # 也不会好。此时直接短路返回，服务保持在线、页面照常打开，取证进入冷却，
-    # 彻底切断「失败 → os._exit → Restart=always → 再失败」的死循环烧 CPU。
+    # 也不会好。此时直接短路返回，服务保持在线、页面照常打开，取证进入冷却。
     if _browser_hard_down():
         return {"ok": False, "reason": _BROWSER_DOWN_REASON}
     blocked, circuit_reason = _circuit_check()
     if blocked:
         return {"ok": False, "busy": True, "reason": circuit_reason}
-    try:
-        future = _CAPTURE_POOL.submit(_capture_asset_locked, asset_id)
-    except RuntimeError:  # 线程池已关闭（进程在退）
-        return {"ok": False, "reason": "取证线程池已关闭"}
-    try:
-        result = future.result(timeout=_CAPTURE_TIMEOUT)
-    except FuturesTimeout:
-        # 超时说明这个线程里的 Playwright 已经卡死（DNS 黑洞、无限重定向）。
-        # 不换线程的话，后面每一次取证都会排在它后面直到进程重启——
-        # 「取证断断续续」有一半是这么来的。
-        _reset_capture_pool()
-        log.warning("取证超时 %ss，已重建取证线程 asset=%s", _CAPTURE_TIMEOUT, asset_id)
-        return {
-            "ok": False, "busy": True, "executor_stall": True,
-            "reason": "取证超时，已重建执行线程",
-        }
-    except Exception as exc:  # noqa: BLE001 线程里的异常不该变成 500
-        log.exception("取证线程异常 asset=%s", asset_id)
-        # 异常路径同样要回收：不能只照顾正常返回，否则一次异常就把浏览器
-        # 连同空闲堆留在进程里，直到下一次正常取证才清——低性能机上这段
-        # 空窗足以把可用内存推到见底。释放幂等，重复调用无副作用。
-        release_browser_resources()
-        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"[:300]}
-    else:
-        # 浏览器起不来时，这个线程已经被 Playwright 留下的 event loop 毒化了，
-        # 留在池里只会让后面每一次取证都报同一句话。换一个新线程。
-        text = f"{result.get('reason') or ''}{result.get('error') or ''}"
+
+    with _CAPTURE_PROC_LOCK:
+        if _ACTIVE_CAPTURE_PROC is not None and _ACTIVE_CAPTURE_PROC.poll() is None:
+            return {"ok": False, "busy": True, "executor_stall": True, "reason": "取证子进程忙碌"}
+        spec = _build_capture_spec(asset_id)
+        if spec.get("missing"):
+            return {"ok": False, "reason": "资产不存在"}
+        ipc = _capture_ipc_dir()
+        tag = f"{asset_id}-{uuid.uuid4().hex[:12]}"
+        input_path = ipc / f"in-{tag}.json"
+        result_path = ipc / f"out-{tag}.json"
+        stderr_path = ipc / f"err-{tag}.log"
+        input_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+        cmd = [
+            sys.executable, "-m", "silver_sentinel.capture_worker",
+            "--input", str(input_path), "--result", str(result_path),
+        ]
+        try:
+            with stderr_path.open("wb") as errf:
+                proc = subprocess.Popen(
+                    cmd,
+                    env=_capture_subprocess_env(),
+                    cwd=str(settings.data_dir),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=errf,
+                    start_new_session=True,
+                )
+            _ACTIVE_CAPTURE_PROC = proc
+            try:
+                proc.wait(timeout=_CAPTURE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc)
+                _record_pool_reset()
+                log.warning("取证子进程超时 %ss，已强杀进程组 asset=%s", _CAPTURE_TIMEOUT, asset_id)
+                return {
+                    "ok": False, "busy": True, "executor_stall": True,
+                    "reason": "取证超时，已强杀取证进程组",
+                }
+            finally:
+                _ACTIVE_CAPTURE_PROC = None
+        except OSError as exc:  # noqa: BLE001
+            _record_pool_reset()
+            return {"ok": False, "executor_stall": True, "reason": f"取证子进程启动失败：{exc}"[:300]}
+        finally:
+            input_path.unlink(missing_ok=True)
+
+        stderr_text = ""
+        if stderr_path.is_file():
+            stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")[-400:]
+            stderr_path.unlink(missing_ok=True)
+        if proc.returncode != 0 or not result_path.is_file():
+            _record_pool_reset()
+            if _is_permanent_browser_error(stderr_text):
+                _note_browser_failure(stderr_text)
+            return {
+                "ok": False, "executor_stall": True,
+                "reason": f"取证子进程异常退出（code={proc.returncode}）：{stderr_text}"[:400],
+            }
+        try:
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            _record_pool_reset()
+            return {"ok": False, "executor_stall": True, "reason": f"取证结果解析失败：{exc}"[:300]}
+        finally:
+            result_path.unlink(missing_ok=True)
+
+        if payload.get("executor_error"):
+            _record_pool_reset()
+            return {"ok": False, "executor_stall": True, "reason": str(payload["executor_error"])[:400]}
+        text = f"{payload.get('reason') or ''}{payload.get('error') or ''}"
         if "浏览器不可用" in text or "asyncio loop" in text or "different thread" in text:
-            _reset_capture_pool()   # 内含 close()，已经回收浏览器
+            _record_pool_reset()
             _note_browser_failure(text)
         else:
             _BROWSER_FAILS[0] = 0
-            # 所有调用方（手动取证 / 监控复访 / 研判周期）都走这里。
-            # 以前只有 run_batch 在批末释放，绕过它的三条路径会让浏览器
-            # 用完不关、堆不归还——正是「跑一阵内存只涨不跌」的来源。
-            # 放在这一层统一兜底，run_batch 里那段重复释放随之移除。
-            release_browser_resources()
         _circuit_on_success()
-        return result
+        return _persist_observation(asset_id, payload)
 
 
 # 连续多少次「浏览器不可用」就认定进程里的 Playwright 已经不可救。
@@ -929,27 +1033,7 @@ def _note_browser_failure(text: str = "") -> None:
 
 
 def _reset_capture_pool() -> None:
-    global _CAPTURE_POOL
-    # 超时往往意味着旧线程里的 Chromium 已经卡死（DNS 黑洞 / swap IO）。
-    # 只换线程池不关浏览器的话，旧线程仍攥着几百 MB 内存不放，新线程又
-    # 拉起一个 Chromium——每次超时累积一组，RSS 一路涨到把整机推入颠簸。
-    # 这里主动关一次：close() 内部有 driver PID 进程树强杀兜底，能回收
-    # 卡死线程持有的浏览器。放在换池之前，确保释放发生在下一次取证之前。
-    try:
-        get_web_sandbox().close()
-    except Exception:  # noqa: BLE001 清理失败不该挡住重建
-        log.debug("重建取证线程时关闭浏览器失败", exc_info=True)
-    old = _CAPTURE_POOL
-    before = sum(1 for t in threading.enumerate() if t.name.startswith("ss-capture"))
-    _CAPTURE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ss-capture")
-    try:
-        # 卡死的 Playwright 线程不可强杀，也不能 join()（会永久钉住主线程）；
-        # 只做有界观测，真实回收依赖后续子进程隔离（Wave 2 ARC-02）。
-        old.shutdown(wait=False, cancel_futures=True)
-    except Exception:  # noqa: BLE001
-        pass
-    after = sum(1 for t in threading.enumerate() if t.name.startswith("ss-capture"))
-    log.debug("取证线程重建观测：存活 %s → %s", before, after)
+    """兼容入口：记录一次执行器故障；子进程已被 killpg 强杀，无需重建线程池。"""
     _record_pool_reset()
 
 
@@ -965,6 +1049,13 @@ def _fast_dead(host: str) -> str:
     """
     if not host or not settings.allow_network:
         return ""
+    # IP 字面量不进 DNS 查询：dns.resolver 会把它当域名查并误报 NXDOMAIN。
+    import ipaddress
+    try:
+        ipaddress.ip_address(host)
+        return ""
+    except ValueError:
+        pass
     try:
         import dns.resolver
 
@@ -994,25 +1085,40 @@ def _tcp_alive(host: str, port: int, timeout: float = 5.0, attempts: int = 2) ->
     return False
 
 
-def _capture_asset_locked(asset_id: int) -> dict[str, Any]:
-    with session_scope() as s:
-        asset = s.get(Asset, asset_id)
-        if asset is None:
-            return {"ok": False, "reason": "资产不存在"}
-        kind, value = asset.kind, asset.value
-        tier = asset.tier
-        state = asset.capture_state or "pending"
-        meta = dict(asset.meta or {})
+def _stage_evidence_file(data: bytes, extension: str) -> dict[str, Any]:
+    """把证据字节写入证据仓（与 evidence.append 的路径约定一致），不写数据库。"""
+    digest = hashlib.sha256(data).hexdigest()
+    target = settings.evidence_dir / f"{digest}{extension}"
+    if not target.exists():
+        target.write_bytes(data)
+    return {"sha256": digest, "path": str(target), "size": len(data), "extension": extension}
+
+
+def _empty_payload(asset_id: int, **kw: Any) -> dict[str, Any]:
+    return {
+        "ok": False, "asset_id": asset_id, "evidence": [], "facts": {},
+        "obs": {}, "meta": {}, "apk_info": {}, "evidence_written": [], **kw,
+    }
+
+
+def observe_asset(spec: dict[str, Any]) -> dict[str, Any]:
+    """子进程侧纯取证：Playwright 取证 + 证据仓落盘 + 事实抽取，不写数据库。"""
+    asset_id = int(spec["asset_id"])
+    kind = spec["kind"]
+    value = spec["value"]
+    tier = spec["tier"]
+    state = spec.get("state") or "pending"
+    meta = dict(spec.get("meta") or {})
 
     if kind not in (AssetKind.DOMAIN.value, AssetKind.URL.value):
-        _set_capture_state(asset_id, "skipped", f"{kind} 不支持页面取证")
-        return {"ok": False, "skipped": True, "reason": f"{kind} 不支持页面取证"}
+        return _empty_payload(asset_id, skipped=True, capture_state="skipped",
+                              capture_error=f"{kind} 不支持页面取证",
+                              reason=f"{kind} 不支持页面取证")
 
     probe_host = _host_of(value) if kind == AssetKind.URL.value else value
     dead = _fast_dead(probe_host)
     if dead:
-        _set_capture_state(asset_id, "dead", dead)
-        return {"ok": False, "reason": dead}
+        return _empty_payload(asset_id, capture_state="dead", capture_error=dead, reason=dead)
 
     urls = _candidate_urls(kind, value)
     # 端口级预检：443 和 80 都连不上时，浏览器必然要各等一个 30 秒超时。
@@ -1027,8 +1133,7 @@ def _capture_asset_locked(asset_id: int) -> dict[str, Any]:
     ]
     if urls and not reachable:
         reason = "端口无法连接（HTTP/HTTPS 均不通）"
-        _set_capture_state(asset_id, "dead", reason)
-        return {"ok": False, "reason": reason}
+        return _empty_payload(asset_id, capture_state="dead", capture_error=reason, reason=reason)
 
     obs = None
     last_error = ""
@@ -1048,362 +1153,549 @@ def _capture_asset_locked(asset_id: int) -> dict[str, Any]:
         log.debug("取证失败 %s：%s", url, last_error)
 
     if obs is None:
-        _set_capture_state(asset_id, "failed", "无可访问地址")
-        return {"ok": False, "reason": "无可访问地址"}
+        reason = "无可访问地址"
+        return _empty_payload(asset_id, capture_state="failed", capture_error=reason, reason=reason)
 
     if not (obs.html or obs.screenshot or obs.text):
-        _set_capture_state(asset_id, "failed", last_error or "页面无内容")
-        return {"ok": False, "reason": last_error or "页面无内容", "status": obs.status}
+        reason = last_error or "页面无内容"
+        return _empty_payload(asset_id, capture_state="failed", capture_error=reason,
+                              reason=reason, status=obs.status)
 
     # 安装包链接：DOM 里找不到时，运行时请求里往往有（JS 拼出来的下载地址）。
     # 这一步不产生额外请求，纯属把已经抓到的流量再用一次。
     obs.apk_links = _merge_apk_candidates(obs)
 
-    # ---- 落证据（失败也留痕）
+    # ---- 证据落盘（失败也留痕）：只写证据仓，链上登记由主进程串行完成
+    evidence: list[dict[str, Any]] = []
     evidence_written: list[str] = []
-    # 整段事务串行：chain_tip() 读到链尾到 commit 之间不能插进别的写事务，
-    # 否则两条链会各自按旧链尾算 prev_hash，链就分叉（线上 id=15535 那处）。
-    page_text_evid = 0  # 本轮 page_text 证据 id，传给 rescore 作幂等键
+
+    def stage(kind_name: str, data: bytes, note: str, extension: str, mime: str) -> None:
+        item = _stage_evidence_file(data, extension)
+        item.update({"kind": kind_name, "note": note, "mime": mime})
+        evidence.append(item)
+        evidence_written.append(kind_name)
+
+    url_note = (obs.final_url or obs.url)[:180]
+
+    if obs.html:
+        stage("page_html", obs.html.encode("utf-8")[:_MAX_HTML],
+              f"页面 HTML 原文 {url_note}", ".html", "text/html")
+    if obs.text:
+        stage("page_text", obs.text.encode("utf-8")[:_MAX_TEXT],
+              f"页面正文 {url_note}", ".txt", "text/plain")
+    if obs.screenshot:
+        stage("screenshot", obs.screenshot,
+              f"首屏截图 {url_note}", ".png", "image/png")
+    if obs.screenshot_full:
+        stage("screenshot_full", obs.screenshot_full,
+              f"全页截图 {url_note}", ".jpg", "image/jpeg")
+    if obs.requests:
+        stage("network",
+              json.dumps({"url": obs.url, "final_url": obs.final_url, "requests": obs.requests[:500]},
+                         ensure_ascii=False).encode("utf-8")[:_MAX_NETWORK],
+              f"运行时网络请求 {len(obs.requests)} 条", ".json", "application/json")
+    if obs.tls:
+        stage("tls_cert", json.dumps(obs.tls, ensure_ascii=False).encode("utf-8"),
+              f"TLS 证书 {obs.tls.get('issuer', '')[:80]}", ".json", "application/json")
+    if obs.forms:
+        stage("forms", json.dumps(obs.forms, ensure_ascii=False).encode("utf-8"),
+              f"表单结构 {len(obs.forms)} 个", ".json", "application/json")
+
+    # ---- 事实回写：这些字段会直接参与评分与分级
+    facts = dict(meta.get("facts") or {})
+    if obs.title:
+        facts["page_title"] = obs.title[:200]
+    facts["page_text_len"] = len(obs.text or "")
+    # 正文过短通常不是「没内容」，是「内容在图片/JS 里」——这类页面的
+    # 词库分一定偏低，不能据此判定无害。记下来，给 ML 当特征，
+    # 也让界面能提示「纯图落地页，需看截图」。
+    if facts["page_text_len"] < 300:
+        facts["low_text_page"] = True
+    facts["web_engine"] = obs.engine
+    facts["web_status"] = obs.status
+    facts["web_egress"] = obs.egress
+    if obs.final_url and obs.final_url != obs.url:
+        facts["final_url"] = obs.final_url[:500]
+    if obs.tls:
+        facts["tls_issuer"] = obs.tls.get("issuer", "")[:160]
+        facts["tls_subject"] = obs.tls.get("subject", "")[:160]
+    if obs.apk_links:
+        facts["apk_links"] = obs.apk_links[:10]
+        facts["forces_apk_download"] = True
+    if obs.blocked:
+        facts["blocked_requests"] = len(obs.blocked)
+    if obs.error:
+        facts["web_error"] = obs.error
+
+    # 二维码：先看截图里有没有，再从页面图片的 data URI 兜底
+    qr_links = _decode_qrcodes(obs)
+    if qr_links:
+        facts["qrcode_links"] = qr_links[:10]
+        evidence_written.append("qrcode")
+
+    if obs.requests:
+        hosts = sorted({_host_of(r.get("url", "")) for r in obs.requests if r.get("url")})
+        facts["page_third_party_hosts"] = [h for h in hosts if h][:15]
+        posts = [
+            r["url"] for r in obs.requests
+            if r.get("method", "GET").upper() not in ("GET", "HEAD", "OPTIONS")
+        ]
+        if posts:
+            facts["page_post_targets"] = posts[:10]
+
+    # ---- 内容规则：页面正文就是最重要的证据
+    content_signals = _content_signals(obs, facts)
+    if content_signals:
+        facts["content_rule_hits"] = [s["rule_id"] for s in content_signals]
+
+    # ---- 自称与冒充：词库看「用了什么词」，这里看「说自己是哪个机构」。
+    # 这是词库识别不了的：骗子的用词和正规站完全一样（补贴/养老/民政），
+    # 但它必须声称自己是财政部，而财政部的官方域名只有一个。
+    # 提到外面：用途分类也要用它；若放在 try 里，claim 一抛异常这里就未定义。
+    claim_host = _host_of(obs.final_url or obs.url) or probe_host
+    try:
+        from .claim import analyze_html
+
+        claim = analyze_html(obs.html or "", claim_host).as_dict()
+        facts["claim"] = claim
+        # 页面自己写的备案号，和「本域名实际备案」是两件事。
+        # 先记下来，由 license_owners 用本地缓存比对，不在这里联网。
+        if claim.get("icp"):
+            facts["claimed_icp"] = claim["icp"]
+            # 备案号 ↔ 域名的绑定关系是确定性的：号是真的，但它不属于你。
+            # 只查本地缓存（ICP 缓存 30 天），不在这里联网。
+            try:
+                from .enrich.icp import get_icp
+                from .normalize import registrable_domain
+
+                owners = get_icp().license_owners(claim["icp"])
+                cur = registrable_domain(claim_host)
+                if owners and cur and cur not in owners:
+                    claim["verdict"] = "fake_icp"
+                    claim["level"] = 4
+                    claim["reasons"] = [
+                        f"页面备案号 {claim['icp']} 归属 {owners[0]}，与当前域名不一致"
+                    ]
+                    facts["claim"] = claim
+            except Exception as exc:  # noqa: BLE001
+                log.debug("备案号比对失败：%s", exc)
+    except Exception as exc:  # noqa: BLE001 抽取失败不能影响取证
+        log.debug("自称抽取失败 %s：%s", asset_id, exc)
+
+    # ---- 用途分类：先回答「这个站是干什么的」。
+    # 词库保广（发现阶段宁多收），用途保细（进队列后把客服站/论坛/电商
+    # 挡在高危队列外）。它只影响排序，不产生风险分，也不删除资产。
+    try:
+        from .features import extract as extract_features
+        from .purpose import analyze as analyze_purpose
+
+        bundle = extract_features(
+            url=obs.final_url or obs.url,
+            html=obs.html or "",
+            text=obs.text or "",
+            facts=facts,
+            requests=obs.requests,
+            forms=obs.forms,
+            tls=obs.tls,
+            apk_links=obs.apk_links,
+        )
+        facts["features"] = bundle.as_dict()
+        purpose = analyze_purpose(bundle, host=claim_host, facts=facts,
+                                  text=(obs.text or "")[:20000])
+        facts["purpose"] = purpose.as_dict()
+    except Exception as exc:  # noqa: BLE001 用途分类失败不能影响取证
+        log.debug("用途分类失败 %s：%s", asset_id, exc)
+
+    # ---- 证书 SAN：一个站的证书里往往写着整批域名。
+    #
+    # 放在取证流程里而不是发现层：只有已经确认要看的目标，才值得多花
+    # 一次 TLS 握手（200ms，标准库，零外部配额）。
+    try:
+        from .collectors.cert import fetch as fetch_cert
+
+        cert = fetch_cert(claim_host or probe_host, timeout=8.0)
+        if cert.ok:
+            facts["cert"] = cert.as_dict()
+            if len(cert.dns_names) > 1:
+                facts["cert_dns_names"] = cert.dns_names
+            # Playwright 的 security_details 只给 subject/issuer，
+            # 这里补上更完整的版本（含有效期与序列号）
+            if cert.issuer and not facts.get("tls_issuer"):
+                facts["tls_issuer"] = cert.issuer
+            if cert.subject and not facts.get("tls_subject"):
+                facts["tls_subject"] = cert.subject
+    except Exception as exc:  # noqa: BLE001 证书取不到不影响取证
+        log.debug("证书解析失败 %s：%s", asset_id, exc)
+
+    # ---- 后端端点：数据往哪走。
+    #
+    # 首页只是一张诱饵，真正收身份证和银行卡的是第二跳。实测 np4w53 首页
+    # 连 <form> 都没有，提交地址 https://d7k2m.cn/submit.php 只写在 1.html
+    # 的 JS 里；十个同模板站共用这一个端点。
+    #
+    # 这一步必须在涉老判定之前做：第二跳的表单页才是「身份索取」的直接
+    # 证据，而首页正文里一个证件字样都没有。
+    hop = obs.second_hop or {}
+    hop_text = ""
+    try:
+        from .collectors.endpoints import extract as extract_endpoints
+
+        first = extract_endpoints(
+            obs.html or "", obs.final_url or obs.url, dom_forms=obs.forms
+        )
+        second = None
+        if hop.get("html"):
+            hop_text = str(hop.get("text") or "")
+            second = extract_endpoints(str(hop["html"]), str(hop.get("url") or ""))
+
+        merged: list = []
+        seen_keys: set[tuple[str, str]] = set()
+        for ep in (second.endpoints if second else []) + first.endpoints:
+            key = (ep.url, ep.method)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            merged.append(ep)
+
+        facts["endpoints"] = [e.as_dict() for e in merged[:10]]
+        host_union: list[str] = []
+        for src in (second.backend_hosts if second else []) + first.backend_hosts:
+            if src not in host_union:
+                host_union.append(src)
+        facts["backend_hosts"] = host_union[:10]
+
+        # 汇总所有端点上的敏感字段类型——这是 elder 的 identity 证据
+        kinds: list[str] = []
+        for ep in merged:
+            for k in ep.sensitive:
+                if k not in kinds:
+                    kinds.append(k)
+        facts["sensitive_fields"] = kinds
+        if any(e.disguised for e in merged):
+            facts["disguised_fields"] = sorted(
+                {n for e in merged for n in e.disguised}
+            )
+        if hop:
+            facts["form_page"] = {
+                "url": str(hop.get("url") or "")[:300],
+                "title": str(hop.get("title") or "")[:200],
+                "button": str(hop.get("button") or "")[:60],
+                "inputs": int(hop.get("inputs") or 0),
+                "navigated": bool(hop.get("navigated")),
+            }
+    except Exception as exc:  # noqa: BLE001 端点提取失败不能影响取证
+        log.debug("端点提取失败 %s：%s", asset_id, exc)
+
+    # ---- 诱饵 / 蜜罐：这一页是不是样子货。
+    #
+    # 暖阳那一批（26537.net）首页写着「安全检测中心，请稍候」，正文一个
+    # 涉老词都没有，于是被判「证据不足」扔在候选池里躺着。判断没错，
+    # 结论错了：它不是没有价值，它是**分发渠道**。
+    #
+    # 这一步要在涉老判定之前，因为诱饵的价值就是「把人送到下一跳」，
+    # 那条证据要能进 elder 的「转化动作」。反过来，WAF 挑战页也被识别成
+    # 「请稍候」，所以必须先把它从证据链里摘出去——拿它判低分等于
+    # 用「我们被墙了」证明「对方没问题」。
+    try:
+        from .decoy import assess as assess_decoy
+
+        sig = assess_decoy(
+            html=obs.html or "",
+            text=obs.text or "",
+            title=obs.title or "",
+            status=obs.status or 0,
+            final_url=obs.final_url or obs.url,
+            request_host=claim_host or probe_host,
+            html_len=obs.html_len or len(obs.html or ""),
+            forms=obs.forms,
+            second_hop=hop,
+            apk_links=obs.apk_links,
+            download_entries=obs.download_entries,
+            post_targets=facts.get("page_post_targets") or [],
+            honeypot_report=obs.honeypot,
+        )
+        facts["decoy"] = sig.as_dict()
+        if sig.is_decoy:
+            log.info("诱饵页 %s：%s", value[:40], sig.reason)
+        if sig.honeypot:
+            log.info("反自动化措施 %s：%s", value[:40], "；".join(sig.honeypot_reasons[:2]))
+
+        # 被 WAF 拦了：证据（截图/HTML）照样留，但这一趟不产生结论。
+        # 按 blocked 冷却一天再试——把它当「内容为空」判低分，会让一批
+        # 正常站永久沉底，而且再也捞不回来（capture_state 已是 captured）。
+        if sig.is_interstitial():
+            meta["facts"] = facts
+            meta["decoy"] = sig.as_dict()
+            return _empty_payload(
+                asset_id,
+                capture_state="blocked",
+                capture_error=f"被 {sig.blocked_by} 拦截，页面非目标内容",
+                blocked_retry_hours=float(settings.capture_blocked_retry_hours),
+                kind=FAILURE_BLOCKED,
+                reason=f"被 {sig.blocked_by} 拦截（WAF 挑战页，待重试）",
+                status=obs.status,
+                evidence=evidence,
+                evidence_written=evidence_written,
+                facts=facts,
+                meta=meta,
+            )
+    except Exception as exc:  # noqa: BLE001 诱饵判定失败不能影响取证
+        log.debug("诱饵判定失败 %s：%s", asset_id, exc)
+
+    # ---- 涉老判定：这个站是不是在骗老人的钱。
+    # 与「用途」正交：用途回答「这站是干什么的」，涉老回答「冲着谁来的」。
+    # 客服站也会被判用途，但不会被判涉老——两者的词表没有交集。
+    try:
+        from .elder import assess as assess_elder
+
+        # 第二跳的表单页正文合并进去：首页写「补贴已到账」，2 跳才写
+        # 「请输入身份证号 / 银行卡号」。只看首页等于只看到诱饵。
+        elder_text = ((hop_text + "\n" if hop_text else "") + (obs.text or ""))[:40000]
+        elder = assess_elder(facts, text=elder_text)
+        facts["elder"] = elder.as_dict()
+    except Exception as exc:  # noqa: BLE001 涉老判定失败不能影响取证
+        log.debug("涉老判定失败 %s：%s", asset_id, exc)
+
+    # ---- 主体实体：钱交给谁、联系谁。
+    # 用与涉老判定同一份正文（首页 + 第二跳），落地页的收款信息常在第二跳。
+    # 主体比 IP 硬：证书会重签、IP 会换，收款卡和微信号不会天天换。
+    try:
+        from .entities import as_dict as entities_as_dict
+        from .entities import from_text as extract_entities
+
+        facts["entities"] = entities_as_dict(extract_entities(elder_text))
+    except Exception as exc:  # noqa: BLE001 实体抽取失败不能影响取证
+        log.debug("主体实体抽取失败 %s：%s", asset_id, exc)
+
+    # 取证完成，解除「不许降档」的保护——从此按证据说话
+    meta.pop("await_capture", None)
+    meta["facts"] = facts
+    meta["web_observation"] = {
+        k: obs.as_dict()[k]
+        for k in ("final_url", "status", "title", "apk_links", "forms", "blocked",
+                  "elapsed", "engine", "screenshot_bytes", "screenshot_full_bytes",
+                  "honeypot", "egress", "tls")
+    }
+    obs_summary = {
+        k: obs.as_dict()[k]
+        for k in ("url", "final_url", "status", "title", "html_len", "tls",
+                  "apk_links", "download_entries", "egress")
+    }
+    obs_summary["html_hash"] = _simhash(obs.text or obs.html or "")
+    obs_summary["shot_hash"] = _dhash(obs.screenshot)
+    obs_summary["cert_fp"] = hashlib.sha256(
+        f"{obs.tls.get('subject', '')}|{obs.tls.get('issuer', '')}|{obs.tls.get('valid_from', '')}".encode()
+    ).hexdigest()[:32] if obs.tls else ""
+    obs_summary["ips"] = ",".join(sorted(set(facts.get("ips") or [])))[:400]
+    obs_summary["text"] = (obs.text or "")[:_MAX_TEXT]
+
+    # ---- APK 下载（子进程侧，纯文件落盘 + 静态分析，不写数据库）
+    apk_info: dict[str, Any] = {}
+    apk_hints = list(obs.apk_links)
+    apk_hints += [u for u in (facts.get("qrcode_links") or []) if ".apk" in u.lower()]
+    apk_signal = False
+    apk_too_large = None
+    if apk_hints:
+        apk_info, apk_signal, apk_too_large = _download_apk_child(
+            asset_id, apk_hints, obs.final_url or obs.url, tier,
+            int(spec.get("apk_quota_left_bytes", 0)), facts,
+        )
+        if apk_info.get("ok"):
+            evidence_written.append("apk")
+            evidence.append({
+                "kind": "apk", "path": str(settings.evidence_dir / f"{apk_info['sha256']}.apk"),
+                "sha256": apk_info["sha256"], "size": int(apk_info.get("size", 0)),
+                "note": f"安装包源文件 {apk_info.get('url', '')[:120]}",
+                "mime": "application/vnd.android.package-archive", "extension": ".apk",
+            })
+        elif apk_info.get("error_evidence"):
+            evidence.append(apk_info["error_evidence"])
+
+    return {
+        "ok": True,
+        "asset_id": asset_id,
+        "capture_state": "captured",
+        "status": obs.status,
+        "title": obs.title,
+        "final_url": obs.final_url,
+        "egress": obs.egress,
+        "evidence": evidence,
+        "evidence_written": evidence_written,
+        "facts": facts,
+        "meta": meta,
+        "obs": obs_summary,
+        "apk": apk_info,
+        "apk_signal": apk_signal,
+        "apk_too_large": apk_too_large,
+    }
+
+
+def _download_apk_child(
+    asset_id: int, links: list[str], page_url: str, tier: str,
+    quota_left_bytes: int, facts: dict[str, Any],
+) -> tuple[dict[str, Any], bool, dict[str, Any] | None]:
+    """子进程侧 APK 下载与静态分析：只写证据仓，不写数据库。"""
+    tiers = {t.strip() for t in runtime_settings.get(runtime_settings.CAPTURE_AUTO_APK_TIERS, "watch,confirmed").split(",")}
+    if tier == TIER_CANDIDATE:
+        max_mb = _apk_size_cap(tier)
+    elif tier in tiers:
+        configured = runtime_settings.get_int(runtime_settings.CAPTURE_APK_MAX_MB, 0)
+        max_mb = configured or _apk_size_cap(tier)
+    else:
+        return {"ok": False, "skipped": True, "reason": f"{tier} 档不自动下载"}, False, None
+
+    if _disk_free_gb() < 1.5:
+        return {"ok": False, "skipped": True, "reason": "数据盘剩余不足 1.5G，暂停下载安装包"}, False, None
+    if quota_left_bytes <= 0:
+        return {"ok": False, "skipped": True, "reason": "今日 APK 配额已用尽"}, False, None
+
+    candidates = apk_fetch.candidate_links(links, page_url, limit=2)
+    if not candidates:
+        return {"ok": False, "skipped": True, "reason": "页面未发现安装包链接"}, False, None
+
+    max_bytes = min(max_mb * 1024 * 1024, max(1, quota_left_bytes))
+    too_large: dict[str, Any] | None = None
+    last_error_evidence: dict[str, Any] | None = None
+    for link in candidates:
+        result = apk_fetch.fetch(link, max_bytes=max_bytes, referer=page_url)
+        if not result.ok:
+            err_item = _stage_evidence_file(
+                json.dumps({"stage": "apk", "url": link, "reason": result.reason}, ensure_ascii=False).encode(),
+                ".json",
+            )
+            err_item.update({
+                "kind": "capture_error",
+                "note": f"安装包下载失败：{result.reason}"[:200],
+                "mime": "application/json",
+            })
+            last_error_evidence = err_item
+            oversize = _parse_oversize(result.reason)
+            if oversize:
+                too_large = {"size_mb": oversize, "url": link[:300]}
+                facts["apk_too_large"] = too_large
+            continue
+
+        analysis: dict[str, Any] = {}
+        try:
+            from .collectors import apk as apk_collector
+
+            analysis = apk_collector.analyze(result.path)
+        except Exception as exc:  # noqa: BLE001 解析失败不影响证据落盘
+            log.debug("APK 静态解析失败 %s：%s", result.url, exc)
+
+        target = settings.evidence_dir / f"{result.sha256}.apk"
+        if not target.exists():
+            try:
+                import shutil
+                shutil.copyfile(result.path, target)
+            except OSError as exc:
+                log.warning("APK 证据写仓失败：%s", exc)
+        try:
+            Path(result.path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        info = result.as_dict()
+        info["apk_analysis"] = analysis.get("facts") or {}
+        return info, True, None
+    return {"ok": False, "reason": "全部候选链接下载失败", "error_evidence": last_error_evidence}, False, too_large
+
+
+def _persist_observation(asset_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    """主进程唯一落库入口：证据链、资产元数据、评分分级与同源展开。"""
+    state = payload.get("capture_state") or "captured"
+    evidence_items = list(payload.get("evidence") or [])
+    if state != "captured":
+        with chain_write_scope() as s:
+            for item in evidence_items:
+                path = Path(item["path"])
+                if path.is_file():
+                    append_evidence_file(
+                        s, asset_id, item["kind"], path, note=item.get("note", ""),
+                        mime=item.get("mime", ""), dedupe=True,
+                    )
+            asset = s.get(Asset, asset_id)
+            if asset is not None:
+                asset.capture_state = state
+                asset.capture_error = str(payload.get("capture_error") or payload.get("reason") or "")[:500]
+                if state == "blocked":
+                    asset.capture_retry_at = utcnow() + timedelta(
+                        hours=float(payload.get("blocked_retry_hours") or settings.capture_blocked_retry_hours)
+                    )
+                elif state == "dead":
+                    asset.capture_retry_at = utcnow() + retry_delay(FAILURE_DEAD)
+        result = {"ok": False, "reason": payload.get("reason") or payload.get("capture_error") or "取证失败"}
+        if payload.get("kind"):
+            result["kind"] = payload["kind"]
+        if payload.get("skipped"):
+            result["skipped"] = True
+        if payload.get("status"):
+            result["status"] = payload["status"]
+        return result
+
+    facts = dict(payload.get("facts") or {})
+    meta = dict(payload.get("meta") or {})
+    obs = dict(payload.get("obs") or {})
+    apk_info = dict(payload.get("apk") or {})
+    too_large = payload.get("apk_too_large")
+    evidence_written = list(payload.get("evidence_written") or [])
+
     with chain_write_scope() as s:
         asset = s.get(Asset, asset_id)
         if asset is None:
             return {"ok": False, "reason": "资产消失"}
-        url_note = (obs.final_url or obs.url)[:180]
-
-        if obs.html:
-            append_evidence(
-                s, asset_id, "page_html", obs.html.encode("utf-8")[:_MAX_HTML],
-                note=f"页面 HTML 原文 {url_note}", extension=".html", mime="text/html",
+        page_text_evid = 0
+        for item in evidence_items:
+            path = Path(item["path"])
+            if not path.is_file():
+                continue
+            ev = append_evidence_file(
+                s, asset_id, item["kind"], path, note=item.get("note", ""),
+                mime=item.get("mime", ""), dedupe=True,
             )
-            evidence_written.append("page_html")
-        if obs.text:
-            text_row = append_evidence(
-                s, asset_id, "page_text", obs.text.encode("utf-8")[:_MAX_TEXT],
-                note=f"页面正文 {url_note}", extension=".txt", mime="text/plain",
-            )
-            page_text_evid = int(getattr(text_row, "id", 0) or 0)
-            evidence_written.append("page_text")
-        if obs.screenshot:
-            append_evidence(
-                s, asset_id, "screenshot", obs.screenshot,
-                note=f"首屏截图 {url_note}", extension=".png", mime="image/png",
-            )
-            evidence_written.append("screenshot")
-        if obs.screenshot_full:
-            append_evidence(
-                s, asset_id, "screenshot_full", obs.screenshot_full,
-                note=f"全页截图 {url_note}", extension=".jpg", mime="image/jpeg",
-            )
-            evidence_written.append("screenshot_full")
-        if obs.requests:
-            append_evidence(
-                s, asset_id, "network",
-                json.dumps(
-                    {"url": obs.url, "final_url": obs.final_url, "requests": obs.requests[:500]},
-                    ensure_ascii=False,
-                ).encode("utf-8")[:_MAX_NETWORK],
-                note=f"运行时网络请求 {len(obs.requests)} 条", extension=".json", mime="application/json",
-            )
-            evidence_written.append("network")
-        if obs.tls:
-            append_evidence(
-                s, asset_id, "tls_cert",
-                json.dumps(obs.tls, ensure_ascii=False).encode("utf-8"),
-                note=f"TLS 证书 {obs.tls.get('issuer', '')[:80]}", extension=".json", mime="application/json",
-            )
-            evidence_written.append("tls_cert")
-        if obs.forms:
-            append_evidence(
-                s, asset_id, "forms",
-                json.dumps(obs.forms, ensure_ascii=False).encode("utf-8"),
-                note=f"表单结构 {len(obs.forms)} 个", extension=".json", mime="application/json",
-            )
-            evidence_written.append("forms")
+            if item["kind"] == "page_text":
+                page_text_evid = int(getattr(ev, "id", 0) or 0)
 
-        # ---- 事实回写：这些字段会直接参与评分与分级
-        facts = dict(meta.get("facts") or {})
-        if obs.title:
-            facts["page_title"] = obs.title[:200]
-        facts["page_text_len"] = len(obs.text or "")
-        # 正文过短通常不是「没内容」，是「内容在图片/JS 里」——这类页面的
-        # 词库分一定偏低，不能据此判定无害。记下来，给 ML 当特征，
-        # 也让界面能提示「纯图落地页，需看截图」。
-        if facts["page_text_len"] < 300:
-            facts["low_text_page"] = True
-        facts["web_engine"] = obs.engine
-        facts["web_status"] = obs.status
-        facts["web_egress"] = obs.egress
-        if obs.final_url and obs.final_url != obs.url:
-            facts["final_url"] = obs.final_url[:500]
-        if obs.tls:
-            facts["tls_issuer"] = obs.tls.get("issuer", "")[:160]
-            facts["tls_subject"] = obs.tls.get("subject", "")[:160]
-        if obs.apk_links:
-            facts["apk_links"] = obs.apk_links[:10]
-            facts["forces_apk_download"] = True
-        if obs.blocked:
-            facts["blocked_requests"] = len(obs.blocked)
-        if obs.error:
-            facts["web_error"] = obs.error
-
-        # 二维码：先看截图里有没有，再从页面图片的 data URI 兜底
-        qr_links = _decode_qrcodes(obs)
-        if qr_links:
-            facts["qrcode_links"] = qr_links[:10]
-            evidence_written.append("qrcode")
-
-        if obs.requests:
-            hosts = sorted({_host_of(r.get("url", "")) for r in obs.requests if r.get("url")})
-            facts["page_third_party_hosts"] = [h for h in hosts if h][:15]
-            posts = [
-                r["url"] for r in obs.requests
-                if r.get("method", "GET").upper() not in ("GET", "HEAD", "OPTIONS")
-            ]
-            if posts:
-                facts["page_post_targets"] = posts[:10]
-
-        # ---- 内容规则：页面正文就是最重要的证据
-        content_signals = _content_signals(obs, facts)
-        if content_signals:
-            facts["content_rule_hits"] = [s["rule_id"] for s in content_signals]
-
-        # ---- 自称与冒充：词库看「用了什么词」，这里看「说自己是哪个机构」。
-        # 这是词库识别不了的：骗子的用词和正规站完全一样（补贴/养老/民政），
-        # 但它必须声称自己是财政部，而财政部的官方域名只有一个。
-        # 提到外面：用途分类也要用它；若放在 try 里，claim 一抛异常这里就未定义。
-        claim_host = _host_of(obs.final_url or obs.url) or probe_host
-        try:
-            from .claim import analyze_html
-
-            claim = analyze_html(obs.html or "", claim_host).as_dict()
-            facts["claim"] = claim
-            # 页面自己写的备案号，和「本域名实际备案」是两件事。
-            # 先记下来，由 license_owners 用本地缓存比对，不在这里联网。
-            if claim.get("icp"):
-                facts["claimed_icp"] = claim["icp"]
-                # 备案号 ↔ 域名的绑定关系是确定性的：号是真的，但它不属于你。
-                # 只查本地缓存（ICP 缓存 30 天），不在这里联网。
-                try:
-                    from .enrich.icp import get_icp
-                    from .normalize import registrable_domain
-
-                    owners = get_icp().license_owners(claim["icp"])
-                    cur = registrable_domain(claim_host)
-                    if owners and cur and cur not in owners:
-                        claim["verdict"] = "fake_icp"
-                        claim["level"] = 4
-                        claim["reasons"] = [
-                            f"页面备案号 {claim['icp']} 归属 {owners[0]}，与当前域名不一致"
-                        ]
-                        facts["claim"] = claim
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("备案号比对失败：%s", exc)
-        except Exception as exc:  # noqa: BLE001 抽取失败不能影响取证
-            log.debug("自称抽取失败 %s：%s", asset_id, exc)
-
-        # ---- 用途分类：先回答「这个站是干什么的」。
-        # 词库保广（发现阶段宁多收），用途保细（进队列后把客服站/论坛/电商
-        # 挡在高危队列外）。它只影响排序，不产生风险分，也不删除资产。
-        try:
-            from .features import extract as extract_features
-            from .purpose import analyze as analyze_purpose
-
-            bundle = extract_features(
-                url=obs.final_url or obs.url,
-                html=obs.html or "",
-                text=obs.text or "",
-                facts=facts,
-                requests=obs.requests,
-                forms=obs.forms,
-                tls=obs.tls,
-                apk_links=obs.apk_links,
-            )
-            facts["features"] = bundle.as_dict()
-            purpose = analyze_purpose(bundle, host=claim_host, facts=facts,
-                                      text=(obs.text or "")[:20000])
-            facts["purpose"] = purpose.as_dict()
-        except Exception as exc:  # noqa: BLE001 用途分类失败不能影响取证
-            log.debug("用途分类失败 %s：%s", asset_id, exc)
-
-        # ---- 证书 SAN：一个站的证书里往往写着整批域名。
-        #
-        # 放在取证流程里而不是发现层：只有已经确认要看的目标，才值得多花
-        # 一次 TLS 握手（200ms，标准库，零外部配额）。
-        try:
-            from .collectors.cert import fetch as fetch_cert
-
-            cert = fetch_cert(claim_host or probe_host, timeout=8.0)
-            if cert.ok:
-                facts["cert"] = cert.as_dict()
-                if len(cert.dns_names) > 1:
-                    facts["cert_dns_names"] = cert.dns_names
-                # Playwright 的 security_details 只给 subject/issuer，
-                # 这里补上更完整的版本（含有效期与序列号）
-                if cert.issuer and not facts.get("tls_issuer"):
-                    facts["tls_issuer"] = cert.issuer
-                if cert.subject and not facts.get("tls_subject"):
-                    facts["tls_subject"] = cert.subject
-        except Exception as exc:  # noqa: BLE001 证书取不到不影响取证
-            log.debug("证书解析失败 %s：%s", asset_id, exc)
-
-        # ---- 后端端点：数据往哪走。
-        #
-        # 首页只是一张诱饵，真正收身份证和银行卡的是第二跳。实测 np4w53 首页
-        # 连 <form> 都没有，提交地址 https://d7k2m.cn/submit.php 只写在 1.html
-        # 的 JS 里；十个同模板站共用这一个端点。
-        #
-        # 这一步必须在涉老判定之前做：第二跳的表单页才是「身份索取」的直接
-        # 证据，而首页正文里一个证件字样都没有。
-        hop = obs.second_hop or {}
-        hop_text = ""
-        try:
-            from .collectors.endpoints import extract as extract_endpoints
-
-            first = extract_endpoints(
-                obs.html or "", obs.final_url or obs.url, dom_forms=obs.forms
-            )
-            second = None
-            if hop.get("html"):
-                hop_text = str(hop.get("text") or "")
-                second = extract_endpoints(str(hop["html"]), str(hop.get("url") or ""))
-
-            merged: list = []
-            seen_keys: set[tuple[str, str]] = set()
-            for ep in (second.endpoints if second else []) + first.endpoints:
-                key = (ep.url, ep.method)
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                merged.append(ep)
-
-            facts["endpoints"] = [e.as_dict() for e in merged[:10]]
-            host_union: list[str] = []
-            for src in (second.backend_hosts if second else []) + first.backend_hosts:
-                if src not in host_union:
-                    host_union.append(src)
-            facts["backend_hosts"] = host_union[:10]
-
-            # 汇总所有端点上的敏感字段类型——这是 elder 的 identity 证据
-            kinds: list[str] = []
-            for ep in merged:
-                for k in ep.sensitive:
-                    if k not in kinds:
-                        kinds.append(k)
-            facts["sensitive_fields"] = kinds
-            if any(e.disguised for e in merged):
-                facts["disguised_fields"] = sorted(
-                    {n for e in merged for n in e.disguised}
-                )
-            if hop:
-                facts["form_page"] = {
-                    "url": str(hop.get("url") or "")[:300],
-                    "title": str(hop.get("title") or "")[:200],
-                    "button": str(hop.get("button") or "")[:60],
-                    "inputs": int(hop.get("inputs") or 0),
-                    "navigated": bool(hop.get("navigated")),
+        if too_large:
+            facts["apk_too_large"] = too_large
+        if apk_info.get("ok"):
+            meta["apk_file"] = {
+                "sha256": apk_info.get("sha256"),
+                "size": apk_info.get("size"),
+                "url": str(apk_info.get("url") or "")[:300],
+                "path": str(settings.evidence_dir / f"{apk_info.get('sha256')}.apk"),
+            }
+            expired = dict(meta.get("facts") or {})
+            expired.pop("apk_too_large", None)
+            meta["facts"] = expired
+            afacts = apk_info.get("apk_analysis") or {}
+            if afacts:
+                meta["apk_analysis"] = {
+                    "package_name": afacts.get("package_name") or "",
+                    "dangerous_permission_count": afacts.get("dangerous_permission_count") or 0,
+                    "has_accessibility": bool(afacts.get("has_accessibility")),
+                    "permissions": (afacts.get("permissions") or [])[:24],
+                    "sha256": afacts.get("file_sha256") or "",
+                    "file_size": afacts.get("file_size") or 0,
+                    "manifest_obfuscated": bool(afacts.get("manifest_obfuscated")),
+                    "apk_ok": bool(afacts.get("apk_ok")),
+                    "cert_sha256": afacts.get("cert_sha256") or "",
+                    "signer": afacts.get("signer") or "",
+                    "packer": afacts.get("packer") or "",
+                    "dex_count": afacts.get("dex_count") or 0,
                 }
-        except Exception as exc:  # noqa: BLE001 端点提取失败不能影响取证
-            log.debug("端点提取失败 %s：%s", asset_id, exc)
-
-        # ---- 诱饵 / 蜜罐：这一页是不是样子货。
-        #
-        # 暖阳那一批（26537.net）首页写着「安全检测中心，请稍候」，正文一个
-        # 涉老词都没有，于是被判「证据不足」扔在候选池里躺着。判断没错，
-        # 结论错了：它不是没有价值，它是**分发渠道**。
-        #
-        # 这一步要在涉老判定之前，因为诱饵的价值就是「把人送到下一跳」，
-        # 那条证据要能进 elder 的「转化动作」。反过来，WAF 挑战页也被识别成
-        # 「请稍候」，所以必须先把它从证据链里摘出去——拿它判低分等于
-        # 用「我们被墙了」证明「对方没问题」。
-        try:
-            from .decoy import assess as assess_decoy
-
-            sig = assess_decoy(
-                html=obs.html or "",
-                text=obs.text or "",
-                title=obs.title or "",
-                status=obs.status or 0,
-                final_url=obs.final_url or obs.url,
-                request_host=claim_host or probe_host,
-                html_len=obs.html_len or len(obs.html or ""),
-                forms=obs.forms,
-                second_hop=hop,
-                apk_links=obs.apk_links,
-                download_entries=obs.download_entries,
-                post_targets=facts.get("page_post_targets") or [],
-                honeypot_report=obs.honeypot,
-            )
-            facts["decoy"] = sig.as_dict()
-            if sig.is_decoy:
-                log.info("诱饵页 %s：%s", value[:40], sig.reason)
-            if sig.honeypot:
-                log.info("反自动化措施 %s：%s", value[:40], "；".join(sig.honeypot_reasons[:2]))
-
-            # 被 WAF 拦了：证据（截图/HTML）照样留，但这一趟不产生结论。
-            # 按 blocked 冷却一天再试——把它当「内容为空」判低分，会让一批
-            # 正常站永久沉底，而且再也捞不回来（capture_state 已是 captured）。
-            if sig.is_interstitial():
-                meta["facts"] = facts
-                meta["decoy"] = sig.as_dict()
-                asset.meta = meta
-                asset.capture_state = "failed"
-                asset.capture_error = f"被 {sig.blocked_by} 拦截，页面非目标内容"
-                asset.capture_retry_at = utcnow() + timedelta(
-                    hours=settings.capture_blocked_retry_hours
-                )
-                s.flush()
-                return {
-                    "ok": False,
-                    "kind": FAILURE_BLOCKED,
-                    "reason": f"被 {sig.blocked_by} 拦截（WAF 挑战页，待重试）",
-                    "status": obs.status,
-                }
-        except Exception as exc:  # noqa: BLE001 诱饵判定失败不能影响取证
-            log.debug("诱饵判定失败 %s：%s", asset_id, exc)
-
-        # ---- 涉老判定：这个站是不是在骗老人的钱。
-        # 与「用途」正交：用途回答「这站是干什么的」，涉老回答「冲着谁来的」。
-        # 客服站也会被判用途，但不会被判涉老——两者的词表没有交集。
-        try:
-            from .elder import assess as assess_elder
-
-            # 第二跳的表单页正文合并进去：首页写「补贴已到账」，2 跳才写
-            # 「请输入身份证号 / 银行卡号」。只看首页等于只看到诱饵。
-            elder_text = ((hop_text + "\n" if hop_text else "") + (obs.text or ""))[:40000]
-            elder = assess_elder(facts, text=elder_text)
-            facts["elder"] = elder.as_dict()
-        except Exception as exc:  # noqa: BLE001 涉老判定失败不能影响取证
-            log.debug("涉老判定失败 %s：%s", asset_id, exc)
-
-        # ---- 主体实体：钱交给谁、联系谁。
-        # 用与涉老判定同一份正文（首页 + 第二跳），落地页的收款信息常在第二跳。
-        # 主体比 IP 硬：证书会重签、IP 会换，收款卡和微信号不会天天换。
-        try:
-            from .entities import as_dict as entities_as_dict
-            from .entities import from_text as extract_entities
-
-            facts["entities"] = entities_as_dict(extract_entities(elder_text))
-        except Exception as exc:  # noqa: BLE001 实体抽取失败不能影响取证
-            log.debug("主体实体抽取失败 %s：%s", asset_id, exc)
-
-        # 取证完成，解除「不许降档」的保护——从此按证据说话
-        meta.pop("await_capture", None)
         meta["facts"] = facts
-        meta["web_observation"] = {
-            k: obs.as_dict()[k]
-            for k in ("final_url", "status", "title", "apk_links", "forms", "blocked",
-                      "elapsed", "engine", "screenshot_bytes", "screenshot_full_bytes",
-                      "honeypot", "egress", "tls")
-        }
         asset.meta = meta
 
-        # 关键一步：拿页面正文重算评分。
-        # 之前这里只做 triage.apply，分数还是「只有域名」时算出来的——
-        # 于是取证做得再多，也永远进不了 watch（域名特征上限 38.8 < 50）。
+        # 子进程全文正文用于重算评分；证据已落仓，这里按字节读回保证与旧口径等价。
+        text_for_score = str(obs.get("text") or "")
+        if page_text_evid:
+            row = s.get(Evidence, page_text_evid)
+            if row is not None:
+                text_for_score = read_evidence_bytes(row).decode("utf-8", "replace")
         from .scoring.reassess import rescore
 
         rescored = rescore(
-            s, asset, facts=facts, text=obs.text or "",
+            s, asset, facts=facts, text=text_for_score,
             evidence_id=page_text_evid, trigger="capture",
         )
         decision_reasons = rescored["reasons"]
@@ -1413,12 +1705,13 @@ def _capture_asset_locked(asset_id: int) -> dict[str, Any]:
 
     _set_capture_state(asset_id, "captured")
 
-    # ---- 同源折叠：算出这一条属于哪一批。
-    #
-    # 一次证书带 91 个域名、一个 submit.php 背后 77 个前端，列表页平铺出来
-    # 就是九十行一模一样的东西，人工复核看不出「这是一批」。
-    # 键的优先级在 grouping 里定：团伙 > 同证书 > 同收单端点 > 同模板。
-    # 没有把握就不成组——错组比不组更糟，它会把无关的站折叠成「一伙的」。
+    kind, value = payload.get("kind", ""), payload.get("value", "")
+    with session_scope() as s:
+        row = s.get(Asset, asset_id)
+        if row is not None:
+            kind, value = row.kind, row.value
+
+    # ---- 同源折叠
     try:
         from .grouping import compute as compute_group
 
@@ -1433,11 +1726,10 @@ def _capture_asset_locked(asset_id: int) -> dict[str, Any]:
                     row_meta["group_label"] = glabel
                     row.meta = row_meta
                 s.flush()
-    except Exception as exc:  # noqa: BLE001 分组失败不能影响取证结论
+    except Exception as exc:  # noqa: BLE001
         log.debug("分组计算失败 %s：%s", asset_id, exc)
 
-    # ---- 后端端点入库：一个 submit.php 背后是一整批域名。
-    # 放在事务外，独立失败不影响本次取证结论。
+    # ---- 后端端点入库
     try:
         backends = _register_backend_assets(asset_id, value, facts)
         if backends:
@@ -1445,9 +1737,7 @@ def _capture_asset_locked(asset_id: int) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         log.debug("后端端点登记异常 %s：%s", asset_id, exc)
 
-    # ---- 证书 SAN 展开：一个站带出一批站。
-    # 只对确认有问题的站做（涉老 / 高危安装包 / 高分），否则每抓一个正常站
-    # 就展开一次，队列会被灌爆。
+    # ---- 证书 SAN 展开
     elder = facts.get("elder") or {}
     worth_spread = (
         bool(isinstance(elder, dict) and elder.get("elder"))
@@ -1462,16 +1752,8 @@ def _capture_asset_locked(asset_id: int) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001
             log.debug("同证书展开异常 %s：%s", asset_id, exc)
 
-    # ---- APK 下载（在事务外做，别把长下载塞进数据库事务）
-    apk_info: dict[str, Any] = {}
-    apk_hints = list(obs.apk_links)
-    apk_hints += [u for u in (facts.get("qrcode_links") or []) if ".apk" in u.lower()]
-    if apk_hints:
-        apk_info = _maybe_download_apk(asset_id, apk_hints, obs.final_url or obs.url, tier)
-        if apk_info.get("ok"):
-            evidence_written.append("apk")
-        # 下载失败也要走一遍：`apk_too_large` / `apk_unparsed` 是「有包但没拿到」
-        # 的证据，分级必须知道。只在成功时调用等于把这类站当成「没有安装包」。
+    # ---- APK 失败信号（apk_too_large / apk_unparsed 都要让分级知道）
+    if payload.get("apk_signal") or apk_info or too_large:
         _apply_apk_signal(asset_id)
 
     # ---- 指纹与变更
@@ -1485,19 +1767,19 @@ def _capture_asset_locked(asset_id: int) -> dict[str, Any]:
     emit(
         "capture.done",
         asset_id=asset_id,
-        status=obs.status,
+        status=obs.get("status", 0),
         evidence=len(evidence_written),
         apk=bool(apk_info.get("ok")),
         changes=changes,
-        egress=obs.egress,
+        egress=obs.get("egress", ""),
     )
     return {
         "ok": True,
         "asset_id": asset_id,
-        "status": obs.status,
-        "title": obs.title,
-        "final_url": obs.final_url,
-        "egress": obs.egress,
+        "status": obs.get("status", 0),
+        "title": obs.get("title", ""),
+        "final_url": obs.get("final_url", ""),
+        "egress": obs.get("egress", ""),
         "evidence": evidence_written,
         "apk": apk_info,
         "changes": changes,
@@ -2255,15 +2537,12 @@ def _apply_apk_signal(asset_id: int) -> None:
             )
 
 
-def _record_snapshot(asset_id: int, obs, facts: dict[str, Any], apk_info: dict[str, Any]) -> list[str]:
-    html_hash = _simhash(obs.text or obs.html or "")
-    shot_hash = _dhash(obs.screenshot)
-    cert_fp = ""
-    if obs.tls:
-        cert_fp = hashlib.sha256(
-            f"{obs.tls.get('subject', '')}|{obs.tls.get('issuer', '')}|{obs.tls.get('valid_from', '')}".encode()
-        ).hexdigest()[:32]
-    ips = ",".join(sorted(set(facts.get("ips") or [])))[:400]
+def _record_snapshot(asset_id: int, obs: dict[str, Any], facts: dict[str, Any], apk_info: dict[str, Any]) -> list[str]:
+    """按子进程预计算的指纹登记快照并检测变更（主进程落库）。"""
+    html_hash = obs.get("html_hash") or ""
+    shot_hash = obs.get("shot_hash") or ""
+    cert_fp = obs.get("cert_fp") or ""
+    ips = obs.get("ips") or ""
     apk_sha = (apk_info.get("sha256") or facts.get("apk_file", {}).get("sha256", ""))[:64]
 
     changes: list[str] = []
@@ -2285,9 +2564,9 @@ def _record_snapshot(asset_id: int, obs, facts: dict[str, Any], apk_info: dict[s
                 changes.append("解析地址变化")
             if prev.apk_sha256 and apk_sha and prev.apk_sha256 != apk_sha:
                 changes.append("安装包更换")
-            if prev.http_status and prev.http_status < 400 <= (obs.status or 0):
+            if prev.http_status and prev.http_status < 400 <= (obs.get("status") or 0):
                 changes.append("页面下线")
-            elif prev.http_status >= 400 and 0 < (obs.status or 0) < 400:
+            elif prev.http_status >= 400 and 0 < (obs.get("status") or 0) < 400:
                 changes.append("页面恢复")
 
         s.add(
@@ -2298,9 +2577,9 @@ def _record_snapshot(asset_id: int, obs, facts: dict[str, Any], apk_info: dict[s
                 cert_fp=cert_fp,
                 ips=ips,
                 apk_sha256=apk_sha,
-                http_status=obs.status or 0,
-                final_url=(obs.final_url or obs.url)[:500],
-                title=(obs.title or "")[:300],
+                http_status=obs.get("status") or 0,
+                final_url=(obs.get("final_url") or obs.get("url") or "")[:500],
+                title=(obs.get("title") or "")[:300],
             )
         )
         # 只保留最近 6 条，够了；历史快照没有增量价值，只会把库撑大
@@ -2332,7 +2611,7 @@ def _record_snapshot(asset_id: int, obs, facts: dict[str, Any], apk_info: dict[s
                     matched_terms=changes[:6],
                     score_hint=0.5,
                     asset_id=asset_id,
-                    raw={"changes": changes, "status": obs.status},
+                    raw={"changes": changes, "status": obs.get("status") or 0},
                 )
             )
     if changes:
@@ -2549,7 +2828,7 @@ def _backfill_domains(asset_id: int, facts: dict[str, Any], obs) -> None:
     hosts.extend(facts.get("page_third_party_hosts") or [])
     hosts.extend(facts.get("page_post_targets") or [])
     if obs is not None:
-        hosts.extend(obs.apk_links or [])
+        hosts.extend((obs.get("apk_links") or []) if isinstance(obs, dict) else (obs.apk_links or []))
 
     candidates: list[str] = []
     for item in hosts:
