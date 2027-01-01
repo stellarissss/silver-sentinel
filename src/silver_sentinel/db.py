@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextvars
 import fcntl
 import hashlib
 import logging
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -75,9 +76,28 @@ def get_session_factory() -> sessionmaker[Session]:
     return _SessionLocal
 
 
+# 事务提交后才允许执行的外部副作用（如移动证据文件）。
+# 文件系统不参与数据库回滚：先移文件再 commit，一旦事务失败就会造成
+# 「文件已丢、行未标删」的脱节。注册到本钩子后，rollback 时自动丢弃。
+_COMMIT_HOOKS: contextvars.ContextVar[list[Callable[[], None]] | None] = contextvars.ContextVar(
+    "silver_commit_hooks", default=None
+)
+
+
+def on_commit(fn: Callable[[], None]) -> None:
+    """注册一个仅在 session_scope 提交成功后执行的动作。"""
+    hooks = _COMMIT_HOOKS.get()
+    if hooks is None:
+        fn()
+        return
+    hooks.append(fn)
+
+
 @contextmanager
 def session_scope() -> Iterator[Session]:
     session = get_session_factory()()
+    hooks: list[Callable[[], None]] = []
+    token = _COMMIT_HOOKS.set(hooks)
     try:
         yield session
         session.commit()
@@ -85,7 +105,13 @@ def session_scope() -> Iterator[Session]:
         session.rollback()
         raise
     finally:
+        _COMMIT_HOOKS.reset(token)
         session.close()
+    for fn in hooks:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 文件动作失败不回滚已提交的事务
+            log.warning("提交后副作用执行失败：%s", exc)
 
 
 @contextmanager

@@ -1,6 +1,6 @@
 # 银发哨兵 · 开发总路线（Agent 执行总纲）
 
-> **当前状态**：Wave 0 通过 G0、Wave 1 通过 G1、Wave 2 通过 G2（本地 715 passed，生产 `43.143.3.160` 实测有效；人工抽检分歧率 0.0 已回填）；**当前进入 Wave 3**。
+> **当前状态**：Wave 0 通过 G0、Wave 1 通过 G1、Wave 2 通过 G2，P0 稳定性与口径修复已在生产生效（本地 723 passed，生产 0 重启 / 0 ERROR / 证据缺失归零 / 漏斗同源；人工抽检分歧率 0.0 已回填）；**当前进入 Wave 3**。
 > 性质：不按日历排期，按依赖拓扑与出口闸门推进。以时间换最优实现，每一层验过才进入下一层。
 > 事实源：`docs/60-全量差距审查与纠错路线-v1.16.28.md`（差距清单）、`docs/61-2027项目路线图.md`（RD-xx 任务细节）。
 > 阅读顺序：§1 决策台账 → §2 当前状态 → §3 架构目标态 → §4 后续执行拓扑 → §5 执行协议。
@@ -56,6 +56,10 @@
 | D-31 | ARC-01：`Source` 基类 + 注册表为唯一源清单，新增插件源无需改 engine 主流程；主进程唯一写业务库 |
 | D-32 | ARC-01：保留 `DiscoverEngine` 对外契约与八源健康面板；故障注入支持按进程组杀任一源进程 |
 | D-33 | 在 D-04 不升配约束下，低频源轮转休眠、DNS 缓存改 SQLite 按点查询，避免常驻内存与 swap 颠簸 |
+| D-34 | 证据文件按 sha256 内容寻址共享；软删除仅在无其他活跃引用时移文件，且文件移动注册到数据库提交成功后执行；回收站按移入时间清理；存量缺失证据中回收站真实文件优先还原，不可恢复行补 `deleted_at` 与 tombstone（不伪造内容） |
+| D-35 | `doctor` 区分可恢复进程故障（`problems`）与不可恢复数据/环境问题（`data_issues`），后者只告警不重启；看门狗重启加 10 分钟冷却与连续 3 次无效熔断 |
+| D-36 | 五段漏斗全链路按主进程队列主路径同源重定义：`seen`=队列领取观测数、`matched`=词根命中数、`duplicated`=命中后去重数、`admitted`=命中路径实际新增资产数；子进程 `metric` 仅作源健康；`/api/funnel` 输出 `consistency` 交叉校验 |
+| D-37 | L1 背压暂不动，待生产重启归零后观察 24h 再评估是否加滞回与驻留 |
 
 ### 1.4 六条精神内核（与任一决策冲突时以内核为准）
 
@@ -72,8 +76,10 @@
 | --- | --- |
 | 合规 | `disclose.dry_run=true / mode=dry-run`，`.env` 已同步为 1 |
 | 出站 | `direct-degraded`，`isolation_abandoned=true`，运营页标红自陈「已放弃出站隔离」 |
-| 漏斗 | 五段单调递减，输出 `cold_filtered`；`domain_admitted` 与 `matched/duplicated` 同源 |
-| KPI | `reports` 与 `verified` 分列统计；`evidence_coverage=0.38`（待 Wave 4 提升） |
+| 漏斗 | 五段按主进程队列主路径同源，输出 `consistency.same_source` 与 `admitted_24h` 交叉核对；子进程 `metric` 仅作源健康 |
+| 证据 | `evidence.missing=0`；共享文件按活跃引用删除、提交后移文件、回收站按移入时间清理；存量 420 行从回收站还原真实文件、155 行补 tombstone |
+| 看门狗 | `doctor` 仅对可恢复进程故障退出码 1；重启加 10 分钟冷却与连续 3 次无效熔断，受控重启震荡已消除 |
+| KPI | `reports` 与 `verified` 分列统计；`evidence_coverage≈0.40`（待 Wave 4 提升） |
 | 发现源 | 8 源独立子进程 + SQLite 持久化队列，主进程唯一写库；supervisor 看门狗按进程存活与心跳重启，低频源轮转休眠；8 源健康面板与冻结 follower 剔除告警生效 |
 | 取证 | 单任务独立子进程 + 进程组强杀；主线程死锁止血熔断生效；执行器 stall 不再冷藏目标 48h |
 | 稳定性 | 不升配约束下 DNS 缓存 SQLite 化，常驻内存下降；软件闭环保证「卡不死」，并发具备回升能力 |
@@ -82,8 +88,8 @@
 
 ### 2.2 本地开发基线
 
-- 工作区：`/workspace/silver-sentinel`，main 分支；**715 passed**，ruff 全绿，`py_compile` 通过（94 个源码文件）。
-- 已生效能力：Wave 0（G0 通过）、Wave 1（G1 通过）、Wave 2（G2 通过）；含 `tests/test_quality_gate.py`、`tests/test_capture_subprocess.py`、`tests/test_discover_supervisor.py`。
+- 工作区：`/workspace/silver-sentinel`，main 分支；**723 passed**，ruff 全绿，`py_compile` 通过（94 个源码文件）。
+- 已生效能力：Wave 0（G0 通过）、Wave 1（G1 通过）、Wave 2（G2 通过）、P0 稳定性与口径修复；含 `tests/test_quality_gate.py`、`tests/test_capture_subprocess.py`、`tests/test_discover_supervisor.py`、`tests/test_evidence_audit.py`、`tests/test_doctor.py`、`tests/test_watchdog_fuse.py`、`tests/test_funnel.py`。
 - 分层基线（200 条，100 正 / 100 负，14 类）：发现层 `recall=1.0 / watch_recall=0.54 / category_coverage=1.0 / source_coverage=1.0 / negative_watch_rate=0.0 / out_of_scope_admitted_rate=1.0`；评分层 `verdict_agreement=0.8851 / auc=0.9751 / abstention_rate=0.565`；处置层 `machine_confirmed_rate=0.0 / official_high_risk_rate=0.0 / evidence_rate=1.0 / human_gate_integrity=1.0`。
 - 门禁载体：`gates/check_gates.sh`（全量/轻量）、`tools/install-gates.sh`（本地 `.git/hooks/pre-push`）、`deploy/push.sh` 与 `deploy/install.sh` 前置；无静默绕过，劣化注入与双入口真实阻断已验证。
 - 人工抽检：`data/quality/review_checklist.md`（全量 200 条、40 条优先），分歧率由 `quality-gate record-review` 回填。
@@ -150,7 +156,7 @@
 
 ### Wave 3 ｜ 当前：主攻：范围最广 + 看得最早
 
-**依赖**：G2。**对应**：RD-10、RD-11、RD-12、RD-13、RD-15。
+**依赖**：G2 + P0 稳定性与口径修复（已生效）。**对应**：RD-10、RD-11、RD-12、RD-13、RD-15。
 
 | 任务 | 最优实现 | 验收断言 |
 | --- | --- | --- |

@@ -470,7 +470,10 @@ def cmd_doctor(args) -> int:
 
     from .worker import capture_queue_health, heartbeat_file
 
-    result: dict = {"ok": True, "problems": []}
+    # problems 只收「重启可以修复」的进程故障；证据缺失、依赖缺失、配置缺失
+    # 属于不可通过重启修复的数据/环境问题，记入 data_issues 只告警。
+    # 把二者混在一起会让看门狗每 2 分钟重启一次，却永远修不好已丢失的文件。
+    result: dict = {"ok": True, "restartable": True, "problems": [], "data_issues": []}
     payload: dict = {}
     path = heartbeat_file()
     try:
@@ -573,9 +576,13 @@ def cmd_doctor(args) -> int:
             "missing": ev["missing"], "dup_rows": ev["dup_rows"],
         }
         if ev["missing"]:
-            result["problems"].append(f"{ev['missing']} 条证据明文与密文均不可读")
+            result["data_issues"].append(
+                f"{ev['missing']} 条证据明文与密文均不可读"
+                "（不可通过重启修复，请用 quality-gate / evidence reconcile 核查）"
+            )
     except Exception as exc:  # noqa: BLE001
         result["evidence"] = {"error": str(exc)[:160]}
+        result["data_issues"].append(f"证据审计失败：{str(exc)[:160]}")
 
     # 同盘「远端」：这不是备份，只是同一份密文的第二份拷贝。
     # 只告警不报错——功能上没坏，坏的是磁盘和「以为有备份」的错觉。
@@ -599,7 +606,12 @@ def cmd_doctor(args) -> int:
         except Exception as exc:  # noqa: BLE001
             result["vault"] = {"error": str(exc)[:160]}
 
+    # 把已有的 *_warning 汇总，便于运维界面一处看到全部降级项
+    result["warnings"] = [
+        v for k, v in result.items() if k.endswith("_warning") and isinstance(v, str)
+    ] + list(result.get("capability_warnings") or [])
     result["ok"] = not result["problems"]
+    result["restartable"] = result["ok"]
     if args.quiet and result["ok"]:
         return 0
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1687,7 +1699,7 @@ def cmd_evidence(args) -> int:
     本来就不存在，密文在 `data/vault/blobs/`。只看路径会把正常证据全报成
     丢失（线上排查就这么误判过一次，以为 2.3 万条只剩 142 个文件）。
     """
-    from .evidence import audit, gc_orphans, repair
+    from .evidence import audit, gc_orphans, reconcile_missing, repair
 
     init_db()
     action = args.action
@@ -1699,6 +1711,11 @@ def cmd_evidence(args) -> int:
             out["after"] = audit(with_blobs=False)
     elif action == "gc":
         out = gc_orphans(dry_run=args.dry_run)
+    elif action == "reconcile":
+        apply = not args.dry_run
+        out = reconcile_missing(apply=apply, restore_trash=not args.no_restore_trash)
+        if apply:
+            out["after"] = audit(with_blobs=False)
     else:  # pragma: no cover - argparse 已限制取值
         return 2
     print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -2000,8 +2017,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_replica)
 
     p = sub.add_parser("evidence", help="证据体检：明文/密文/丢失/重复/孤儿")
-    p.add_argument("action", choices=["audit", "repair", "gc"])
+    p.add_argument("action", choices=["audit", "repair", "gc", "reconcile"])
     p.add_argument("--dry-run", action="store_true", help="只报告，不落改动")
+    p.add_argument("--no-restore-trash", action="store_true", help="不还原回收站里的真实文件")
     p.set_defaults(func=cmd_evidence)
 
     p = sub.add_parser("vault", help="加密证据仓：固化、拉取、校验、导出账本")

@@ -477,11 +477,13 @@ class DiscoveryEngine:
     def _consume_queue_item(self, source: str, payload: dict[str, Any]) -> None:
         op = payload.get("op") or "candidate"
         if op == "metric":
-            metrics = payload.get("metrics") or {}
-            for key, delta in metrics.items():
-                if hasattr(self.stats, key) and isinstance(delta, (int, float)):
-                    setattr(self.stats, key, getattr(self.stats, key) + int(delta))
-            self._source_ok(source, int(metrics.get("seen", 0) or metrics.get("matched", 0) or 0))
+            # 子进程 metric 只作源健康明细，绝不进五段漏斗：
+            # 五段必须全部由主进程队列主路径同源产生（D-16）。
+            with self._source_health_lock:
+                slot = self._source_health.get(source)
+                if slot is not None:
+                    slot["metrics"] = dict(payload.get("metrics") or {})
+            self._source_ok(source, 0)
             return
         if op == "pivot_done":
             asset_id = payload.get("asset_id")
@@ -497,11 +499,21 @@ class DiscoveryEngine:
             return
         if op != "candidate":
             return
+        # 五段漏斗回归主路径同源：
+        # seen=主进程从队列领取的观测数；matched=词根命中数；
+        # duplicated=命中后的去重数；admitted=命中路径实际新增资产数。
+        # 子进程上报的 fast_screen 标志不再决定口径。
+        self.stats.seen += 1
+        terms = [str(t) for t in (payload.get("terms") or []) if str(t).strip()]
+        funnel_hit = bool(terms)
+        if funnel_hit:
+            self.stats.matched += 1
         obs_data = payload.get("obs")
         obs = _cert_observation_from_dict(obs_data) if obs_data else None
         key = str(payload.get("dedupe_key") or payload.get("value") or "")
         if key and not self.deduper.add(key):
-            self.stats.duplicated += 1
+            if funnel_hit:
+                self.stats.duplicated += 1
             return
         with self._pending_lock:
             self.pending.append(
@@ -510,9 +522,9 @@ class DiscoveryEngine:
                     str(payload.get("kind") or "domain"),
                     str(payload.get("value") or ""),
                     float(payload.get("score") or 0.0),
-                    list(payload.get("terms") or []),
+                    terms,
                     str(payload.get("host") or ""),
-                    bool(payload.get("fast_screen")),
+                    funnel_hit,
                 )
             )
 
@@ -1273,9 +1285,9 @@ class DiscoveryEngine:
                 fp_counts[obs.fingerprint] = fp_counts.get(obs.fingerprint, 0) + 1
         for row in rows:
             obs, kind, value, score, terms, host = row[:6]
-            # 第 7 位标记是否经过 matched/duplicated 同源的快筛路径；
+            # 第 7 位标记是否来自主路径「词根命中」分支（matched/duplicated 同源）；
             # 只有这条链上的新增资产才能计入漏斗 admitted，避免多源入池污染口径。
-            fast_screen = bool(row[6]) if len(row) > 6 else False
+            funnel_hit = bool(row[6]) if len(row) > 6 else False
             normalized = value
             existing = session.scalar(
                 select(Asset.id).where(Asset.kind == kind, Asset.normalized == normalized)
@@ -1434,7 +1446,7 @@ class DiscoveryEngine:
                 }
             )
             created += 1
-            if fast_screen:
+            if funnel_hit:
                 self.stats.domain_admitted += 1
 
             # 词库命中统计：用来淘汰永远误报的词

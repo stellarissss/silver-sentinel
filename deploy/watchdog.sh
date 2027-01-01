@@ -19,7 +19,10 @@ DATA_DIR="${DATA_DIR:-/var/lib/silver-sentinel/data}"
 MAX_AGE="${MAX_AGE:-300}"
 MAX_RESTARTS="${MAX_RESTARTS:-3}"
 WINDOW=$((60 * 60))                     # 一小时内最多重启 3 次
+COOLDOWN="${COOLDOWN:-600}"             # 两次重启之间至少 10 分钟
+FUSE_THRESHOLD="${FUSE_THRESHOLD:-3}"   # 连续 N 次重启后自检仍失败即熔断
 STATE="${STATE:-/var/lib/silver-sentinel/watchdog.state}"
+FUSE_FILE="${FUSE_FILE:-$DATA_DIR/watchdog.fuse}"
 LOG_FILE="${LOG_FILE:-$DATA_DIR/logs/watchdog.log}"
 CHECK_FILE="${CHECK_FILE:-$DATA_DIR/watchdog.json}"
 
@@ -108,20 +111,49 @@ if [ "${RC:-0}" -eq 0 ]; then
   RC=$?
 fi
 if [ $RC -eq 0 ]; then
+  # 真正通过自检才清零「连续无效重启」计数；宽限期不计入，避免永远不熔断
+  printf '0\n' >"$FUSE_FILE" 2>/dev/null || true
   stamp true "ok"
   exit 0
 fi
 
-# ---- 2. 频率熔断：一小时内已经重启 N 次，就不再重启，改成大声报错
+# 数据/配置类问题由 doctor 分类进 data_issues，退出码仍为 0；
+# 这里再兜一层：若自检报告明确不可重启修复，只告警不重启。
+if printf '%s' "$OUT" | grep -q '"restartable": false'; then
+  log "自检报告判定不可通过重启修复，只告警不重启"
+  printf '%s\n' "$OUT" | tail -20 | while IFS= read -r l; do log "  $l"; done
+  stamp false "data-issue"
+  exit 2
+fi
+
+# ---- 2. 重启冷却 + 频率熔断 + 连续无效熔断
 mkdir -p "$(dirname "$STATE")" 2>/dev/null
 touch "$STATE" 2>/dev/null || true
 NOW="$(date +%s)"
+LAST_TS="$(awk '{v=$1} END{print v}' "$STATE" 2>/dev/null || true)"
 # 只保留窗口内的重启时间戳
 RECENT="$(awk -v now="$NOW" -v win="$WINDOW" '$1 ~ /^[0-9]+$/ && now - $1 < win' "$STATE" 2>/dev/null || true)"
 COUNT="$(printf '%s\n' "$RECENT" | grep -c '[0-9]' || true)"
 
-log "自检未通过（退出码 $RC），准备重启 $SERVICE；近一小时内已重启 ${COUNT}/${MAX_RESTARTS} 次"
+FUSE_COUNT=0
+if [ -f "$FUSE_FILE" ]; then
+  FUSE_COUNT="$(tr -d '[:space:]' <"$FUSE_FILE" 2>/dev/null || echo 0)"
+fi
+case "$FUSE_COUNT" in
+  ''|*[!0-9]*) FUSE_COUNT=0 ;;
+esac
+
+log "自检未通过（退出码 $RC），准备重启 $SERVICE；近一小时内 ${COUNT}/${MAX_RESTARTS} 次，连续无效 ${FUSE_COUNT}/${FUSE_THRESHOLD}"
 printf '%s\n' "$OUT" | tail -20 | while IFS= read -r l; do log "  $l"; done
+
+case "$LAST_TS" in
+  ''|*[!0-9]*) LAST_TS=0 ;;
+esac
+if [ "$LAST_TS" -gt 0 ] && [ "$NOW" -lt $((LAST_TS + COOLDOWN)) ]; then
+  log "重启冷却中（距上次重启 $((NOW - LAST_TS)) 秒 < ${COOLDOWN} 秒），暂不重启"
+  stamp false "cooldown"
+  exit 2
+fi
 
 if [ "${COUNT:-0}" -ge "$MAX_RESTARTS" ]; then
   log "已达重启上限：不再自动重启，需要人工介入（查看 journalctl -u $SERVICE）"
@@ -129,7 +161,14 @@ if [ "${COUNT:-0}" -ge "$MAX_RESTARTS" ]; then
   exit 2
 fi
 
+if [ "$FUSE_COUNT" -ge "$FUSE_THRESHOLD" ]; then
+  log "连续 ${FUSE_COUNT} 次重启后自检仍失败，判定为不可通过重启修复，熔断"
+  stamp false "fused-invalid"
+  exit 2
+fi
+
 printf '%s\n' "$RECENT" "$NOW" | grep '[0-9]' >"$STATE"
+printf '%s\n' "$((FUSE_COUNT + 1))" >"$FUSE_FILE" 2>/dev/null || true
 
 systemctl restart "$SERVICE"
 log "已执行 systemctl restart $SERVICE"

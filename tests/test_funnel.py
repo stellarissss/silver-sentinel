@@ -43,6 +43,8 @@ def test_funnel_is_monotonic_and_cold_not_double_subtracted(fresh_db, monkeypatc
     assert steps["admitted"] == 40
     assert steps["admitted"] <= steps["screened"]
     assert data["cold_filtered"] == 40
+    assert data["consistency"]["same_source"] is True
+    assert data["consistency"]["actual_new_assets_24h"] >= 0
     # 多源入池总数仍完整保留在引擎统计里，不因漏斗同源化而丢失
     assert data["engine"]["stats"]["queued"] == 85
 
@@ -60,18 +62,18 @@ def test_funnel_never_uses_multisource_queued_as_admitted(fresh_db, monkeypatch)
     assert data["engine"]["stats"]["queued"] == 300
 
 
-def test_domain_admitted_counts_only_fast_screen_rows(fresh_db, monkeypatch):
-    """_persist 只对经过快筛同源路径（fast_screen=True）的新增资产计数。"""
+def test_domain_admitted_counts_only_main_path_hit_rows(fresh_db, monkeypatch):
+    """_persist 只对主路径词根命中分支（funnel_hit=True）的新增资产计数。"""
     from silver_sentinel.db import session_scope
     from silver_sentinel.discover.engine import CertObservation
 
     e = _stats(domain_admitted=0, queued=0)
     obs = CertObservation(
-        domain="fast-screen.cn", all_domains=["fast-screen.cn"], issuer="",
+        domain="main-path.cn", all_domains=["main-path.cn"], issuer="",
         not_before="", fingerprint="", log_url="ct_poll", entry_index=1, source="ct_poll",
     )
     rows = [
-        (obs, "domain", "fast-screen.cn", 0.8, ["养老"], "fast-screen.cn", True),
+        (obs, "domain", "main-path.cn", 0.8, ["养老"], "main-path.cn", True),
         (None, "domain", "other-source.cn", 0.5, ["外部"], "other-source.cn", False),
     ]
     with session_scope() as s:

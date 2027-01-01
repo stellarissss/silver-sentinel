@@ -1292,8 +1292,13 @@ def funnel() -> dict[str, Any]:
     screened = deduped
     domain_admitted = live.get("domain_admitted")
     admitted = screened if domain_admitted is None else min(screened, max(0, domain_admitted))
+    same_source_ok = (
+        seen >= matched >= duplicated
+        and admitted <= screened
+        and (domain_admitted is None or domain_admitted <= screened)
+    )
     steps = [
-        {"key": "seen", "label": "已解析证书", "value": seen},
+        {"key": "seen", "label": "队列已解析观测", "value": seen},
         {"key": "matched", "label": "命中词根", "value": matched},
         {"key": "deduped", "label": "去重后", "value": deduped},
         {"key": "screened", "label": "通过快筛", "value": screened},
@@ -1313,6 +1318,12 @@ def funnel() -> dict[str, Any]:
         },
         "admitted_24h": admitted_24h,
         "events_24h": events_24h,
+        "consistency": {
+            "same_source": same_source_ok,
+            "admitted": admitted,
+            "actual_new_assets_24h": admitted_24h,
+            "note": "admitted 为本次运行主路径同源入池数；admitted_24h 为全源 24h 实际新增资产数，时间窗与来源不同，用于趋势交叉核对",
+        },
         "engine": stats,
     }
 

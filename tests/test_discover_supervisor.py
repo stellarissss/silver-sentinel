@@ -258,44 +258,37 @@ def test_dns_cache_sqlite_backend_and_streaming_migration(fresh_db):
 
 
 def test_engine_consumes_queue_with_funnel_accounting(fresh_db):
-    """主进程消费队列时保持 matched/duplicated/domain_admitted 同源口径。"""
+    """主进程队列主路径同源统计：metric 不进漏斗，admitted 为实际新增资产数。"""
     e = de.get_engine()
     q = e._queue
     q.enqueue(source="ct", payload={"op": "metric", "metrics": {"seen": 10, "matched": 3}, "source": "ct"})
-    q.enqueue(
-        source="keywords",
-        payload={
-            "op": "candidate", "obs": None, "kind": "domain", "value": "fast.cn",
-            "score": 0.8, "terms": ["养老"], "host": "fast.cn", "fast_screen": True,
-            "dedupe_key": "fast.cn", "source": "ct_poll",
-        },
-    )
-    q.enqueue(
-        source="keywords",
-        payload={
-            "op": "candidate", "obs": None, "kind": "domain", "value": "fast.cn",
-            "score": 0.8, "terms": ["养老"], "host": "fast.cn", "fast_screen": True,
-            "dedupe_key": "fast.cn", "source": "ct_poll",
-        },
-    )
-    q.enqueue(
-        source="harvest",
-        payload={
-            "op": "candidate", "obs": None, "kind": "domain", "value": "external.cn",
-            "score": 0.7, "terms": ["urlscan"], "host": "external.cn", "fast_screen": False,
-            "dedupe_key": "external.cn", "source": "harvest",
-        },
-    )
+    for value, terms, dedupe_key in (
+        ("fast.cn", ["养老"], "fast.cn"),
+        ("fast.cn", ["养老"], "fast.cn"),
+        ("external.cn", ["urlscan"], "external.cn"),
+        ("shape.cn", [], "shape:shape.cn"),
+    ):
+        q.enqueue(
+            source="keywords",
+            payload={
+                "op": "candidate", "obs": None, "kind": "domain", "value": value,
+                "score": 0.8, "terms": terms, "host": value, "fast_screen": False,
+                "dedupe_key": dedupe_key, "source": "ct_poll",
+            },
+        )
     items = q.claim(consumer="main", limit=10)
     for it in items:
         e._consume_queue_item(it["source"], it["payload"])
     q.ack([it["id"] for it in items])
     e._flush(force=True)
-    assert e.stats.seen == 10
+    # seen=主进程领取的 4 条观测，metric 的 seen=10 只作源健康不进漏斗
+    assert e.stats.seen == 4
     assert e.stats.matched == 3
     assert e.stats.duplicated == 1
-    assert e.stats.domain_admitted == 1
-    assert e.stats.queued == 2
+    # 3 条去重后候选全部新建资产，其中 2 条来自词根命中分支
+    assert e.stats.domain_admitted == 2
+    assert e.stats.queued == 3
+    assert e.status()["sources"]["ct"]["metrics"] == {"seen": 10, "matched": 3}
     st = e.status()
     assert "supervisor" in st and "queue" in st and "sources" in st
     assert set(st["sources"]) == set(de.SOURCE_NAMES)

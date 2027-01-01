@@ -253,3 +253,125 @@ def test_dedupe_remote_removes_duplicate_copy(fresh_db, vaulted):
     assert real["removed"] == 1
     assert not remote.exists()
     assert blob_path(sha).is_file(), "本地那份不能被顺手删掉"
+
+
+def test_shared_file_survives_soft_delete_of_one_asset(fresh_db):
+    """跨资产共享同一内容文件时，删其一不能把另一家的证据文件移走。"""
+    from silver_sentinel.db import session_scope
+    from silver_sentinel.evidence import append, audit, path_of, read_bytes, soft_delete
+    from silver_sentinel.models import Evidence
+
+    with session_scope() as s:
+        a = _asset(s, "a.cn")
+        b = _asset(s, "b.cn")
+        ra = append(s, a.id, "screenshot", b"SHARED-WAF", extension=".png")
+        rb = append(s, b.id, "screenshot", b"SHARED-WAF", extension=".png")
+        aa, ab, shared = ra.id, rb.id, path_of(ra)
+    assert shared == path_of(rb)
+
+    with session_scope() as s:
+        out = soft_delete(s, aa, by="test", reason="a 失效")
+        assert out["shared"] is True
+        assert out["remaining_refs"] == 1
+    assert shared.is_file(), "仍有活跃引用，文件不能移走"
+    with session_scope() as s:
+        assert read_bytes(s.get(Evidence, ab)) == b"SHARED-WAF"
+    assert audit(with_blobs=False)["missing"] == 0
+
+    with session_scope() as s:
+        out = soft_delete(s, ab, by="test", reason="b 失效")
+        assert out["shared"] is False
+    assert not shared.exists(), "最后一个引用删除后，文件才进回收站"
+    assert (settings_trash(fresh_db) / shared.name).is_file()
+
+
+def settings_trash(data_dir):
+    return data_dir / "trash"
+
+
+def test_file_move_only_after_successful_commit(fresh_db, monkeypatch):
+    """事务回滚时不能先把文件移走，否则数据库与文件脱节。"""
+    import silver_sentinel.db as db_mod
+    from silver_sentinel.db import session_scope
+    from silver_sentinel.evidence import append, path_of, soft_delete
+
+    with session_scope() as s:
+        asset = _asset(s, "rollback.cn")
+        row = append(s, asset.id, "page_text", b"keep-me", extension=".txt")
+        eid, path = row.id, path_of(row)
+
+    orig_commit = db_mod.session_scope
+    from contextlib import contextmanager
+
+    @contextmanager
+    def failing_scope():
+        with orig_commit() as s:
+            yield s
+            raise RuntimeError("模拟提交失败")
+
+    monkeypatch.setattr("silver_sentinel.evidence.session_scope", failing_scope)
+    try:
+        with failing_scope() as s:
+            soft_delete(s, eid, by="test")
+    except RuntimeError:
+        pass
+    assert path.is_file(), "事务失败回滚后文件必须原样保留"
+
+
+def test_purge_trash_uses_moved_at_not_mtime(fresh_db):
+    """老文件的原始 mtime 不能决定回收站保留期，按移入时间算。"""
+    import time as _time
+
+    from silver_sentinel.evidence import _mark_trash_moved, purge_trash, trash_dir
+
+    d = trash_dir()
+    fresh = d / "fresh.png"
+    fresh.write_bytes(b"new")
+    old = d / "old.png"
+    old.write_bytes(b"old")
+    old_mtime = _time.time() - 30 * 86400
+    os.utime(old, (old_mtime, old_mtime))
+    _mark_trash_moved(fresh)
+    (d / ".old.png.moved").write_text(str(_time.time() - 30 * 86400), encoding="ascii")
+
+    out = purge_trash(older_than_days=7)
+    assert out["removed"] == 1
+    assert fresh.is_file(), "刚移入回收站的老文件不能被立刻物理删除"
+    assert not old.exists()
+    assert not (d / ".old.png.moved").exists()
+    assert (d / ".fresh.png.moved").is_file(), "未清理的文件应保留移入时间标记"
+    fresh.unlink()
+
+
+def test_reconcile_missing_restores_trash_and_tombstones_lost(fresh_db):
+    """存量缺失证据：trash 里有原文件的还原，彻底丢失的补 tombstone。"""
+    from silver_sentinel.db import session_scope, verify_chain
+    from silver_sentinel.evidence import append, audit, path_of, reconcile_missing, trash_dir
+    from silver_sentinel.models import Evidence
+
+    with session_scope() as s:
+        a = _asset(s, "restore.cn")
+        b = _asset(s, "lost.cn")
+        ra = append(s, a.id, "screenshot", b"IN-TRASH", extension=".png")
+        rb = append(s, b.id, "screenshot", b"GONE-FOREVER", extension=".png")
+        pa, pb = path_of(ra), path_of(rb)
+
+    import shutil
+
+    shutil.move(str(pa), str(trash_dir() / pa.name))
+    pb.unlink()
+
+    dry = reconcile_missing(apply=False)
+    assert dry["missing_rows"] == 2
+    assert dry["restorable_rows"] == 1
+    assert dry["tombstone_candidates"] == 1
+
+    out = reconcile_missing(apply=True)
+    assert out["restored_rows"] == 1
+    assert out["tombstoned_rows"] == 1
+    assert pa.is_file(), "回收站里的真实文件应被还原"
+    assert audit(with_blobs=False)["missing"] == 0
+    with session_scope() as s:
+        assert s.get(Evidence, rb.id).deleted_at is not None
+        assert "历史共享证据文件" in (s.get(Evidence, rb.id).delete_reason or "")
+        assert verify_chain(s)["ok"]

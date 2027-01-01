@@ -13,11 +13,11 @@ import threading
 import time
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .config import settings
-from .db import compute_chain_hash, session_scope
+from .db import compute_chain_hash, on_commit, session_scope
 from .domain import utcnow
 from .models import Evidence
 
@@ -319,11 +319,58 @@ def trash_dir() -> Path:
     return d
 
 
+def _active_ref_count(session: Session, path: str | None, *, exclude_id: int) -> int:
+    """同一 path 下仍有几条未删除的证据行。
+
+    证据文件按 sha256 内容寻址，跨资产共享是常态（一条通用拦截页截图能被
+    上百个资产引用）。删一行时绝不能把共享文件移走，否则其余行会变成
+    「deleted_at 为空、文件却没了」的悬空证据，把看门狗拖进永久重启震荡。
+    """
+    if not path:
+        return 0
+    return int(
+        session.scalar(
+            select(func.count(Evidence.id)).where(
+                Evidence.path == path,
+                Evidence.deleted_at.is_(None),
+                Evidence.id != exclude_id,
+            )
+        )
+        or 0
+    )
+
+
+def _trash_sidecar(path: Path) -> Path:
+    return path.parent / f".{path.name}.moved"
+
+
+def _mark_trash_moved(path: Path) -> None:
+    """记下文件移入回收站的时刻，purge_trash 据此判断保留期。"""
+    try:
+        _trash_sidecar(path).write_text(str(time.time()), encoding="ascii")
+    except OSError:
+        pass
+
+
+def _trash_moved_at(path: Path) -> float:
+    sidecar = _trash_sidecar(path)
+    try:
+        return float(sidecar.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        # 旧版本没有 sidecar：shutil.move 会更新 ctime 而保留 mtime，
+        # 用 ctime 近似「移入时间」，不再把老文件的原始 mtime 当删除时刻。
+        try:
+            return path.stat().st_ctime
+        except OSError:
+            return 0.0
+
+
 def soft_delete(session: Session, evidence_id: int, *, by: str = "", reason: str = "") -> dict:
-    """软删除：文件移到 trash/，数据库留 tombstone。
+    """软删除：仅当无其他活跃引用时才移走文件，数据库留 tombstone。
 
     链上记录不删除，只标记 deleted_at。这样 verify_chain 仍然连续，
-    也能回答「谁在什么时候删了什么、为什么」。
+    也能回答「谁在什么时候删了什么、为什么」。文件移动注册到事务提交
+    成功之后，避免事务回滚造成「文件已丢、行未标删」。
     """
     row = session.get(Evidence, evidence_id)
     if row is None:
@@ -331,25 +378,35 @@ def soft_delete(session: Session, evidence_id: int, *, by: str = "", reason: str
     if row.deleted_at is not None:
         return {"ok": False, "error": "已经删除过了"}
 
-    src = Path(row.path)
-    if not src.is_absolute():
-        src = settings.data_dir / src
+    src = path_of(row)
+    remaining = _active_ref_count(session, row.path, exclude_id=evidence_id)
     dest = src
-    if src.exists():
+    if remaining == 0 and src.exists():
         dest = trash_dir() / src.name
-        try:
-            if dest.exists():
-                dest = trash_dir() / f"{src.stem}.{int(utcnow().timestamp())}{src.suffix}"
-            shutil.move(str(src), str(dest))
-        except OSError:
-            # 文件移不走也不要让数据库状态和文件脱节：保留原路径，只标记
-            dest = src
+        if dest.exists():
+            dest = trash_dir() / f"{src.stem}.{int(time.time())}{src.suffix}"
+
+        def _move_after_commit() -> None:
+            try:
+                if src.exists():
+                    shutil.move(str(src), str(dest))
+                    _mark_trash_moved(dest)
+            except OSError as exc:  # noqa: BLE001
+                log.warning("证据文件移入回收站失败：%s", exc)
+
+        on_commit(_move_after_commit)
 
     row.deleted_at = utcnow()
     row.deleted_by = by or "web"
     row.delete_reason = reason[:300]
     session.flush()
-    return {"ok": True, "id": evidence_id, "path": str(dest)}
+    return {
+        "ok": True,
+        "id": evidence_id,
+        "path": str(dest),
+        "shared": remaining > 0,
+        "remaining_refs": remaining,
+    }
 
 
 def restore(session: Session, evidence_id: int) -> dict:
@@ -365,6 +422,7 @@ def restore(session: Session, evidence_id: int) -> dict:
             target = settings.evidence_dir / name
             try:
                 shutil.move(str(candidate), str(target))
+                _trash_sidecar(candidate).unlink(missing_ok=True)
             except OSError as exc:
                 return {"ok": False, "error": f"恢复失败：{exc}"}
             moved = True
@@ -381,24 +439,112 @@ def restore(session: Session, evidence_id: int) -> dict:
 
 
 def purge_trash(older_than_days: int = 7) -> dict:
-    """物理清理回收站。只清文件，不改数据库记录（tombstone 永久保留）。"""
-    import time
-
+    """物理清理回收站。按移入时间而非原文件 mtime，只清文件、不改数据库。"""
     cutoff = time.time() - older_than_days * 86400
     removed = 0
     freed = 0
     for item in trash_dir().iterdir():
-        if not item.is_file():
+        if item.name.startswith(".") or not item.is_file():
             continue
         try:
-            if item.stat().st_mtime > cutoff:
+            if _trash_moved_at(item) > cutoff:
                 continue
             freed += item.stat().st_size
             item.unlink()
+            _trash_sidecar(item).unlink(missing_ok=True)
             removed += 1
         except OSError:
             continue
     return {"removed": removed, "freed_bytes": freed}
+
+
+def reconcile_missing(
+    *,
+    apply: bool = False,
+    restore_trash: bool = True,
+    by: str = "reconcile",
+    reason: str = "历史共享证据文件已物理丢失，按真实状态补删除标记（不伪造内容）",
+    batch: int = 400,
+) -> dict:
+    """修复存量「行未删除、文件已丢失」的证据。
+
+    回收站里仍有真实文件的先还原（不伪造内容、不回填）；确实不可恢复的
+    按真实状态补 deleted_at + tombstone，使 doctor 与 evidence.audit 自洽。
+    哈希链只依赖 prev_hash / sha256 / captured_at，不因补删标记而断裂。
+    """
+    from .vault import blob_path
+
+    missing_by_path: dict[str, list[int]] = {}
+    last_id = 0
+    while True:
+        with session_scope() as session:
+            rows = session.execute(
+                select(Evidence.id, Evidence.path, Evidence.sha256)
+                .where(Evidence.id > last_id, Evidence.deleted_at.is_(None))
+                .order_by(Evidence.id)
+                .limit(batch)
+            ).all()
+        if not rows:
+            break
+        last_id = rows[-1][0]
+        for ev_id, path, sha in rows:
+            p = Path(path or "")
+            if not p.is_absolute():
+                p = settings.data_dir / p
+            if p.is_file() or blob_path(sha).is_file():
+                continue
+            missing_by_path.setdefault(path or "", []).append(ev_id)
+
+    restored_files = 0
+    restored_rows = 0
+    restorable_files = 0
+    restorable_rows = 0
+    tombstone_ids: list[int] = []
+    lost_paths: list[str] = []
+
+    for path, ids in missing_by_path.items():
+        candidate = trash_dir() / Path(path).name if path else None
+        if restore_trash and candidate is not None and candidate.is_file():
+            if apply:
+                target = settings.data_dir / path
+                try:
+                    if not target.exists():
+                        shutil.move(str(candidate), str(target))
+                        _trash_sidecar(candidate).unlink(missing_ok=True)
+                        restored_files += 1
+                        restored_rows += len(ids)
+                        continue
+                except OSError as exc:  # noqa: BLE001
+                    log.warning("还原回收站证据失败 %s：%s", path, exc)
+            else:
+                restorable_files += 1
+                restorable_rows += len(ids)
+                continue
+        tombstone_ids.extend(ids)
+        lost_paths.append(path)
+
+    if apply:
+        for i in range(0, len(tombstone_ids), batch):
+            chunk = tombstone_ids[i : i + batch]
+            with session_scope() as session:
+                session.execute(
+                    Evidence.__table__.update()
+                    .where(Evidence.id.in_(chunk), Evidence.deleted_at.is_(None))
+                    .values(deleted_at=utcnow(), deleted_by=by, delete_reason=reason[:300])
+                )
+
+    return {
+        "apply": apply,
+        "missing_rows": sum(len(v) for v in missing_by_path.values()),
+        "missing_paths": len(missing_by_path),
+        "restored_files": restored_files,
+        "restored_rows": restored_rows,
+        "restorable_files": restorable_files,
+        "restorable_rows": restorable_rows,
+        "tombstoned_rows": len(tombstone_ids) if apply else 0,
+        "tombstone_candidates": len(tombstone_ids),
+        "lost_paths": lost_paths[:30],
+    }
 
 
 # ---------------------------------------------------------------- 体检与修复
